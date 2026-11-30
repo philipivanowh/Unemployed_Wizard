@@ -29,6 +29,21 @@ export const config = {
   geocoderCenter: parseLatLon(process.env.GEOCODER_CENTER ?? "45.5048,-73.5772"),
   /** Overpass API server for walkway data (OpenStreetMap paths). "off" disables it. */
   overpassUrl: process.env.OVERPASS_URL ?? "https://overpass-api.de/api/interpreter",
+  /**
+   * The Instagram scraper (src/worker.py), run by the server itself: "auto" starts it when
+   * IG_ACCESS_TOKEN is set, "on" always, "off" never.
+   */
+  scraper: (process.env.SCRAPER ?? "auto").trim().toLowerCase(),
+  /** Python interpreter for the scraper (e.g. a virtualenv's python). */
+  python: process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3"),
+  scraperScript: path.join(root, "src", "worker.py"),
+  /**
+   * A login with no upcoming events of its own is deleted once it hasn't been used for this many
+   * hours (so someone who just logged in has time to add one). See src/auth.ts.
+   */
+  userGraceHours: Number(process.env.USER_GRACE_HOURS ?? 24),
+  /** Express "trust proxy": set it (e.g. 1) behind a reverse proxy, so visitors' IPs are seen. */
+  trustProxy: process.env.TRUST_PROXY ?? "",
   /** Max additional pictures per event (thumbnail not counted). */
   maxPicturesPerEvent: 20,
   /** Max size of a single uploaded image. */

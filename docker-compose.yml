@@ -1,0 +1,48 @@
+# The app plus a self-hosted model (Ollama), on one server: no parser API keys or quotas.
+#
+#   IG_ACCESS_TOKEN=... ADMIN_KEY=... docker compose up -d --build
+#
+# The model is downloaded on first use (a few GB, once) into the ollama volume. Choose it with
+# OLLAMA_MODEL; qwen3-vl:4b needs about 5 GB of RAM, qwen3-vl:2b about 3 GB (see src/readme.md).
+# GEMINI_API_KEY etc. are optional: free cloud fallbacks for while the model is busy or down.
+services:
+  app:
+    build: .
+    ports: ["3000:3000"]
+    # Every secret in .env (see .env.example); the settings below are added on top.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      IG_ACCESS_TOKEN: ${IG_ACCESS_TOKEN:-}
+      ADMIN_KEY: ${ADMIN_KEY:-}
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3-vl:4b}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      # One post at a time: a CPU runs the model no faster with more requests in parallel.
+      PARSER_WORKERS: ${PARSER_WORKERS:-1}
+    volumes:
+      - app-data:/app/data
+      - app-uploads:/app/uploads
+    depends_on: [ollama]
+    restart: unless-stopped
+
+  ollama:
+    # Newer Ollama versions add support for newer models; pin a version once one works for you.
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+    restart: unless-stopped
+    # With an NVIDIA GPU on the server, uncomment for much faster parsing:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+volumes:
+  app-data:
+  app-uploads:
+  ollama:

@@ -37,6 +37,23 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_event_pictures_event ON event_pictures (event_id, position);
+
+  -- Logins (see auth.ts). An account is made the first time a username logs in.
+  CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,  -- lowercase
+    password_hash TEXT NOT NULL,         -- scrypt$<salt>$<hash>
+    is_admin      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,         -- sha256 of the cookie's token; the token itself isn't stored
+    user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
 `);
 
 // Databases created before these columns existed get them added.
@@ -48,10 +65,14 @@ const addedColumns: [string, string][] = [
   ["longitude", "REAL"],
   ["instagram_account", "TEXT"], // Instagram username the event came from, if any
   ["instagram_post_url", "TEXT"], // that post's permalink
+  // The user who added the event (null: added before logins existed, or by the scraper). When the
+  // user is deleted (auth.ts: once none of their events is upcoming), their past events stay.
+  ["owner_id", "TEXT REFERENCES users (id) ON DELETE SET NULL"],
 ];
 for (const [column, type] of addedColumns) {
   if (!eventColumns.has(column)) db.exec(`ALTER TABLE events ADD COLUMN ${column} ${type}`);
 }
+db.exec("CREATE INDEX IF NOT EXISTS idx_events_owner ON events (owner_id, date)");
 // Briefly, events stored their Instagram post's timestamp; the post's URL replaced it.
 if (eventColumns.has("instagram_posted_at")) db.exec("ALTER TABLE events DROP COLUMN instagram_posted_at");
 

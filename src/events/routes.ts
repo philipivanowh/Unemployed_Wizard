@@ -4,19 +4,33 @@ import { HttpError } from "../errors.ts";
 import { geocodeAddress } from "../geocode.ts";
 import { findInstagramPost, isDuplicatePostError } from "../instagram.ts";
 import { deleteUploads, eventImagesUpload, getUploadedImages, uploadUrl } from "../uploads.ts";
-import { requireEditAccess } from "../settings.ts";
+import { currentUser } from "../auth.ts";
+import { isAdmin, requireEditAccess } from "../settings.ts";
 import * as repo from "./repository.ts";
 import { createEventSchema, listEventsQuerySchema, updateEventSchema } from "./validation.ts";
 
 export const eventsRouter = Router();
 
-/** Shape returned to clients: filenames become URLs. */
-function serialize(event: repo.EventRecord) {
-  const { thumbnail, pictures, ...rest } = event;
+/** Whether the request may edit or remove this event: admins any, users the ones they added. */
+function canChange(req: Request, event: repo.EventRecord): boolean {
+  if (isAdmin(req)) return true;
+  const user = currentUser(req);
+  return user !== null && event.ownerId !== null && event.ownerId === user.id;
+}
+
+function assertCanChange(req: Request, event: repo.EventRecord): void {
+  if (!canChange(req, event)) throw new HttpError(403, "You can only edit or remove events you added.");
+}
+
+/** Shape returned to clients: filenames become URLs, and `editable` says whether the caller may
+ *  edit or remove it. Who owns an event isn't shown. */
+function serialize(event: repo.EventRecord, req: Request) {
+  const { thumbnail, pictures, ownerId: _ownerId, ...rest } = event;
   return {
     ...rest,
     thumbnailUrl: thumbnail ? uploadUrl(thumbnail) : null,
     pictures: pictures.map((p) => ({ id: p.id, url: uploadUrl(p.filename) })),
+    editable: canChange(req, event),
   };
 }
 
@@ -58,14 +72,14 @@ async function withUploadCleanup<T>(req: Request, fn: () => Promise<T> | T): Pro
 eventsRouter.get("/", (req, res) => {
   const query = listEventsQuerySchema.parse(req.query);
   const { events, total } = repo.listEvents(query);
-  res.json({ events: events.map(serialize), total, limit: query.limit, offset: query.offset });
+  res.json({ events: events.map((e) => serialize(e, req)), total, limit: query.limit, offset: query.offset });
 });
 
 // GET /api/events/:id
 eventsRouter.get("/:id", (req, res) => {
   const event = repo.getEvent(eventId(req));
   if (!event) throw new HttpError(404, "Event not found");
-  res.json(serialize(event));
+  res.json(serialize(event, req));
 });
 
 /** 409 for a post that was uploaded already, pointing at its event. */
@@ -113,6 +127,7 @@ eventsRouter.post("/", requireEditAccess, eventImagesUpload, async (req, res) =>
         fields,
         { thumbnail: images.thumbnail ?? null, pictures: images.pictures },
         { instagramAccount: instagramAccount ?? null, instagramPost: instagramPostUrl ?? null },
+        currentUser(req)?.id ?? null, // owned by whoever is logged in (the scraper isn't: admin key)
       );
     } catch (err) {
       if (instagramPostUrl && isDuplicatePostError(err)) {
@@ -121,7 +136,7 @@ eventsRouter.post("/", requireEditAccess, eventImagesUpload, async (req, res) =>
       throw err;
     }
   });
-  res.status(201).location(`/api/events/${event.id}`).json(serialize(event));
+  res.status(201).location(`/api/events/${event.id}`).json(serialize(event, req));
 });
 
 // PATCH /api/events/:id  (multipart/form-data or JSON; all fields optional)
@@ -137,6 +152,7 @@ eventsRouter.patch("/:id", requireEditAccess, eventImagesUpload, async (req, res
     const id = eventId(req);
     const existing = repo.getEvent(id);
     if (!existing) throw new HttpError(404, "Event not found");
+    assertCanChange(req, existing);
 
     const unknownIds = removePictureIds.filter((pid) => !existing.pictures.some((p) => p.id === pid));
     if (unknownIds.length) {
@@ -172,11 +188,14 @@ eventsRouter.patch("/:id", requireEditAccess, eventImagesUpload, async (req, res
 
   // Committed: now it's safe to remove files that are no longer referenced.
   await deleteUploads(result.orphanedFiles);
-  res.json(serialize(result.event));
+  res.json(serialize(result.event, req));
 });
 
 // DELETE /api/events/:id
 eventsRouter.delete("/:id", requireEditAccess, async (req, res) => {
+  const existing = repo.getEvent(eventId(req));
+  if (!existing) throw new HttpError(404, "Event not found");
+  assertCanChange(req, existing);
   const files = repo.deleteEvent(eventId(req));
   if (!files) throw new HttpError(404, "Event not found");
   await deleteUploads(files);
@@ -189,9 +208,10 @@ eventsRouter.delete("/:id/pictures/:pictureId", requireEditAccess, async (req, r
   const pictureId = String(req.params.pictureId);
   const existing = repo.getEvent(id);
   if (!existing) throw new HttpError(404, "Event not found");
+  assertCanChange(req, existing);
   if (!existing.pictures.some((p) => p.id === pictureId)) throw new HttpError(404, "Picture not found");
 
   const result = repo.updateEvent(id, {}, { removePictureIds: [pictureId] })!;
   await deleteUploads(result.orphanedFiles);
-  res.json(serialize(result.event));
+  res.json(serialize(result.event, req));
 });

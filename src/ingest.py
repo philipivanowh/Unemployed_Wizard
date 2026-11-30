@@ -30,16 +30,33 @@ class TransientError(Exception):
 _local = threading.local()  # one parser per thread: discovery.py parses several posts at once
 
 
+def parser_kind():
+    """Which parser will be used: "free" (vision LLMs on free tiers, post_parser/free_parser.py) if
+    one of its providers has a key, else "paid" (PaddleOCR + Jev + Kimi, post_parser/post_parser.py).
+    Raises RuntimeError, naming what to set, if neither is configured."""
+    from post_parser.free_parser import configured_providers
+
+    if config.PARSER != "paid" and configured_providers():
+        return "free"
+    missing = [key for key in config.REQUIRED_API_KEYS if not os.environ.get(key)]
+    if config.PARSER == "free" or missing:
+        raise RuntimeError("No parser is configured. Set OLLAMA_MODEL (self-hosted) or GEMINI_API_KEY (free; or MISTRAL_API_KEY / "
+                           "OPENROUTER_API_KEY), or all of: " + ", ".join(config.REQUIRED_API_KEYS))
+    return "paid"
+
+
 def get_parser():
     """Built on first use. Raises RuntimeError, naming what's missing, if API keys aren't set."""
     if getattr(_local, "parser", None) is None:
-        missing = [key for key in config.REQUIRED_API_KEYS if not os.environ.get(key)]
-        if missing:
-            raise RuntimeError("Set these environment variables to use the parser: " + ", ".join(missing))
-        # Imported here so that scraping alone works without the parser's heavy dependencies.
-        from post_parser.post_parser import PostParser
+        if parser_kind() == "free":
+            from post_parser.free_parser import FreeParser
 
-        _local.parser = PostParser(kimi_reasoning_effort=config.KIMI_REASONING_EFFORT)
+            _local.parser = FreeParser(max_images=config.PARSER_MAX_IMAGES)
+        else:
+            # Imported here so that scraping alone works without the parser's heavy dependencies.
+            from post_parser.post_parser import PostParser
+
+            _local.parser = PostParser(kimi_reasoning_effort=config.KIMI_REASONING_EFFORT)
     return _local.parser
 
 
@@ -73,6 +90,14 @@ def image_url_for(post):
     return None
 
 
+def image_urls_for(post):
+    """Every photo of the post, in order (a carousel's photos, or the one image/video cover)."""
+    urls = [c["media_url"] for c in post.get("children") or []
+            if c.get("media_type") == "IMAGE" and c.get("media_url")]
+    first = image_url_for(post)
+    return urls or ([first] if first else [])
+
+
 def parse_post(post):
     """Run one scraped post through post_parser (OCR on its image + the LLMs) and return its
     raw answer, a JSON string. The one place that calls the parser, so the loop and
@@ -85,6 +110,7 @@ def parse_post(post):
     post_info = {
         "timestamp": post["timestamp"],
         "thumbnail_url": image_url_for(post),
+        "image_urls": image_urls_for(post),  # the free parser reads every photo of a carousel
         "caption": post["caption"],
         "media_type": post["media_type"],
         "children": post["children"],
@@ -145,14 +171,41 @@ def normalize_time(value):
     return f"{hour:02d}:{minute:02d}"
 
 
+ROOM_RE = re.compile(r"^\s*(?:room|rm|salle|local|suite|floor|level|[ée]tage)\b\.?\s*#?\s*(.+)$", re.I)
+CITY_RE = re.compile(r"^\s*(?:montr[ée]al|qc|qu[ée]bec|canada|h\d[a-z]\s*\d[a-z]\d)(?:\s*,.*)?$", re.I)
+
+
+def place_and_room(parsed):
+    """(address, room) from the parser's answer. The address is the venue's name and its street
+    address ("Gerts, 3480 McTavish St"): the name reads well on the map, the street address finds
+    the spot. address_line_2 is the room ("Room M3-37F" -> room "M3-37F"); a city or postal code
+    there is dropped, anything else stays in the address. The backend's geocoder copes with
+    leftovers, but a room glued onto the address made lookups fail."""
+    clean = lambda v: (v or "").strip() if isinstance(v, str) else ""
+    place, street, line2 = clean(parsed.get("location")), clean(parsed.get("address_line_1")), clean(parsed.get("address_line_2"))
+    parts = [street] if street else []
+    if place and place.lower() not in street.lower():
+        parts.insert(0, place)
+    room = None
+    if line2 and not CITY_RE.match(line2):
+        match = ROOM_RE.match(line2)
+        if match:
+            # "Room M3-37F" -> "M3-37F" (shown as "room M3-37F"); a floor keeps its word: "Floor 3".
+            room = line2 if re.match(r"\s*(?:floor|level|[ée]tage)", line2, re.I) else match.group(1).strip()
+        elif re.search(r"\d", line2) and len(line2) <= 20:  # "M3-37F", "B201"
+            room = line2
+        else:
+            parts.append(line2)
+    return ", ".join(parts), (room[:50] if room else None)
+
+
 def to_event(parsed, post, username):
     """Map the parser's answer onto the TypeScript API's schema (see src/events/validation.ts),
     tagging it with the Instagram post it came from. Raises ValueError if it can't be an event."""
     if not is_deal(parsed):
         raise ValueError("not a deal (is_deal is false)")
 
-    # `location` (e.g. "Trottier") is the fallback when there's no street address.
-    address = ", ".join(x for x in (parsed.get("address_line_1"), parsed.get("address_line_2")) if x) or parsed.get("location")
+    address, room = place_and_room(parsed)
     day, start = normalize_date(parsed.get("date")), normalize_time(parsed.get("start_time"))
     fields = {"title": parsed.get("title"), "date": day, "start_time": start, "address": address}
     missing = [name for name, value in fields.items() if not value]
@@ -172,6 +225,7 @@ def to_event(parsed, post, username):
         "startTime": start,  # 24h HH:MM
         "endTime": normalize_time(parsed.get("end_time")),
         "address": address[:300],
+        "roomNumber": room,
         # The parser has no list of items and the API needs at least one.
         "freeItems": [parsed["title"][:100]],
         "description": description[:5000],

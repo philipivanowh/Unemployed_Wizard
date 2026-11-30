@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Request, RequestHandler } from "express";
+import { currentUser } from "./auth.ts";
 import { db } from "./db.ts";
 import { HttpError } from "./errors.ts";
 
@@ -45,15 +46,26 @@ export const adminKey: string = (() => {
 const digest = (s: string) => createHash("sha256").update(s).digest();
 const adminKeyDigest = digest(adminKey);
 
-/** Whether the request carries the admin key. Compared in constant time. */
-export function isAdmin(req: Request): boolean {
+/** Whether the request carries the admin key (the scraper, ?admin=<key>). Constant-time compare. */
+export function hasAdminKey(req: Request): boolean {
   const given = req.get("x-admin-key");
   return Boolean(given) && timingSafeEqual(digest(given!), adminKeyDigest);
 }
 
-/** Lets a request through if visitors may edit events, or if it comes from an admin. */
+/** An admin: the admin key, or logged in as the admin account (auth.ts). */
+export function isAdmin(req: Request): boolean {
+  return hasAdminKey(req) || Boolean(currentUser(req)?.isAdmin);
+}
+
+/**
+ * Lets a request through if it may add, edit or remove events at all: admins always; logged-in
+ * users while visitor editing is on. Which event a user may change is checked by the route
+ * (only their own). Not logged in answers 401, so the pages send people to the login page.
+ */
 export const requireEditAccess: RequestHandler = (req, _res, next) => {
-  if (publicEditingEnabled() || isAdmin(req)) next();
+  if (isAdmin(req)) next();
+  else if (!currentUser(req)) next(new HttpError(401, "Log in to add, edit or remove events."));
+  else if (publicEditingEnabled()) next();
   else next(new HttpError(403, "Adding, editing and removing events is turned off right now."));
 };
 

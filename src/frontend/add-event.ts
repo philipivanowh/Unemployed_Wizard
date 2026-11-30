@@ -18,6 +18,8 @@
     freeItems: string[];
     description: string;
     thumbnailUrl: string | null;
+    /** The viewer may edit it: they added it, or they're the admin. */
+    editable: boolean;
     latitude: number | null;
     longitude: number | null;
   }
@@ -928,6 +930,10 @@
         error?: string;
         details?: { path?: string; message?: string }[];
       };
+      if (res.status === 401) {
+        goToLogin(); // the session ran out; the form is lost, but this rarely happens mid-edit
+        return;
+      }
       if (!res.ok) {
         let placed = false;
         for (const d of Array.isArray(body.details) ? body.details : []) {
@@ -1060,6 +1066,12 @@
   /** Disables the form (with a message) while this browser isn't allowed to change events. */
   async function checkAccess(): Promise<boolean> {
     const access = await fetchEditAccess();
+    // Adding and editing needs a login: send visitors to the login page, then back here.
+    if (!access.user && !access.admin) {
+      goToLogin();
+      return false;
+    }
+    mountUserBadge(document.querySelector(".topbar nav"), access);
     mountAdminBar(access, (a) => {
       if (a.canEdit) {
         formError.hidden = true;
@@ -1087,7 +1099,9 @@
       const res = await fetch(`/api/events/${encodeURIComponent(id)}`, { cache: "no-store" });
       if (res.status === 404) throw new Error("That event doesn't exist any more. It may have been removed.");
       if (!res.ok) throw new Error(`Couldn't load the event (HTTP ${res.status}).`);
-      fillForm((await res.json()) as CreatedEvent);
+      const event = (await res.json()) as CreatedEvent;
+      if (!event.editable) throw new Error("You can only edit events you added.");
+      fillForm(event);
     } catch (err) {
       setFormEnabled(false);
       showBanner(formError, "Couldn't open this event", [err instanceof Error ? err.message : String(err)]);
