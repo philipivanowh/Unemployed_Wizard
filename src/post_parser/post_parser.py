@@ -147,6 +147,10 @@ class PostParser:
 
             # Check if the error is due to API server traffic.
             error_code = job_response.json().get("code")
+            if error_code == 10010 and os.getenv("OCRSPACE_API_KEY"):
+                # Free fallback instead of waiting minutes for PaddleOCR.
+                print("PaddleOCR is busy; using OCR.space instead.")
+                return self.__ocr_space(jpeg_bytes)
             if error_code == 10010:
                 print(
                     f"Job rejected: PaddleOCR is too busy.\nPolling again in {timeout} seconds.\n{max_attempts - attempts - 1} attemtps remaining."
@@ -214,6 +218,26 @@ class PostParser:
 
         return " ".join(extracted_text)
 
+    def __ocr_space(self, jpeg_bytes: bytes) -> str:
+        """Text on an image from OCR.space's free API (OCRSPACE_API_KEY; about 25,000 calls a
+        month, images up to 1 MB, so bigger ones are shrunk first)."""
+        while len(jpeg_bytes) > 1_000_000:
+            image = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            image = cv2.resize(image, None, fx=0.75, fy=0.75, interpolation=cv2.INTER_AREA)
+            jpeg_bytes = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+        response = self.requests_session.post(
+            "https://api.ocr.space/parse/image",
+            headers={"apikey": os.environ["OCRSPACE_API_KEY"]},
+            data={"OCREngine": "2", "scale": "true"},
+            files={"file": ("image.jpg", io.BytesIO(jpeg_bytes), "image/jpeg")},
+            timeout=60,
+        )
+        response.raise_for_status()
+        body = response.json()
+        if body.get("IsErroredOnProcessing"):
+            raise RuntimeError(f"OCR.space failed: {body.get('ErrorMessage')}")
+        return " ".join(r.get("ParsedText", "") for r in body.get("ParsedResults") or []).strip()
+
     def __parse_text(self, content: str, timeout: float = 120) -> str:
         """Parses post information to produce JSON with the relevant information."""
         # Get response from Kimi API.
@@ -265,7 +289,7 @@ class PostParser:
             for child in post_info["children"][:max_children]:
                 if child["media_type"] != "VIDEO":
                     # Assemble necessary context.
-                    image = self.__parse_image(post_info["media_url"])
+                    image = self.__parse_image(child.get("media_url"))
                     image_text.append(image)
         # Gather parsing content. 
         parsing_content = {

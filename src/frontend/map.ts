@@ -20,6 +20,8 @@ interface MapEvent {
   thumbnailUrl: string | null;
   latitude: number | null;
   longitude: number | null;
+  /** The viewer may edit or remove it: they added it, or they're the admin. */
+  editable: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +253,8 @@ function eventPopup(event: LocatedEvent): HTMLElement {
     void routeGuide.start(event);
   });
   popup.append(go);
-  if (editAccess.canEdit) popup.append(...editControls(event));
+  // Visitors who aren't logged in also get the buttons: they lead to the login page.
+  if (event.editable || (!loggedIn() && editAccess.publicEditing)) popup.append(...editControls(event));
   return popup;
 }
 
@@ -259,12 +262,21 @@ function eventPopup(event: LocatedEvent): HTMLElement {
 // Editing (Edit / Remove in the popup, the "Add event" link, the admin bar)
 
 /** Until the server answers, show no edit controls. */
-let editAccess: EditAccess = { publicEditing: false, admin: false, canEdit: false };
+let editAccess: EditAccess = { publicEditing: false, admin: false, canEdit: false, user: null };
+
+/** Logged in, or an admin by key: changes go straight to the server instead of the login page. */
+function loggedIn(): boolean {
+  return editAccess.user !== null || editAccess.admin;
+}
 
 function applyEditAccess(access: EditAccess): void {
   editAccess = access;
-  const addLink = document.getElementById("add-event-link");
-  if (addLink) addLink.hidden = !access.canEdit;
+  const addLink = document.getElementById("add-event-link") as HTMLAnchorElement | null;
+  if (addLink) {
+    addLink.hidden = !(access.publicEditing || access.admin);
+    addLink.href = loggedIn() ? "/add-event.html" : loginUrl("/add-event.html");
+  }
+  mountUserBadge(document.querySelector("header"), access);
 }
 
 async function refreshEditAccess(): Promise<void> {
@@ -280,12 +292,17 @@ function editControls(event: LocatedEvent): HTMLElement[] {
   note.hidden = true;
 
   const edit = makeElement("a", "Edit");
-  edit.href = `/add-event.html?edit=${encodeURIComponent(event.id)}`;
+  const editPage = `/add-event.html?edit=${encodeURIComponent(event.id)}`;
+  edit.href = loggedIn() ? editPage : loginUrl(editPage);
 
   const remove = makeElement("button", "Remove", "danger");
   remove.type = "button";
   let armed = false;
   remove.addEventListener("click", async () => {
+    if (!loggedIn()) {
+      goToLogin(`/?event=${encodeURIComponent(event.id)}`); // back to this pin afterwards
+      return;
+    }
     if (!armed) {
       armed = true;
       remove.textContent = "Yes, remove";
@@ -299,6 +316,10 @@ function editControls(event: LocatedEvent): HTMLElement[] {
     remove.textContent = "Removing…";
     try {
       const res = await fetch(`/api/events/${encodeURIComponent(event.id)}`, { method: "DELETE", headers: adminHeaders() });
+      if (res.status === 401) {
+        goToLogin(`/?event=${encodeURIComponent(event.id)}`); // the session ran out
+        return;
+      }
       if (!res.ok && res.status !== 404) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error ?? `HTTP ${res.status}`);
@@ -849,12 +870,12 @@ const routeGuide = new RouteGuide({
   },
 });
 
-const eventsLoaded = refreshEvents().then(() => {
-  // /?event=<id> (the Add Event page links here) opens that event's pin.
+// The login check comes first: the pin opened below shows Edit/Remove depending on it.
+const eventsLoaded = Promise.all([refreshEvents(), refreshEditAccess()]).then(() => {
+  // /?event=<id> (the Add Event page and the login page link here) opens that event's pin.
   const focusId = new URLSearchParams(location.search).get("event");
   if (focusId && eventsById.has(focusId)) showEventOnMap(focusId);
 });
-void refreshEditAccess();
 setInterval(() => {
   void refreshEvents();
   void refreshEditAccess();

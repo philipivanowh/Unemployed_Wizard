@@ -31,6 +31,8 @@ export interface EventSource {
 
 export interface EventRecord extends EventFields, EventSource {
   id: string;
+  /** The user who added it (auth.ts), or null (the scraper, or added before logins). */
+  ownerId: string | null;
   thumbnail: string | null;
   pictures: Picture[];
   createdAt: string;
@@ -52,6 +54,7 @@ interface EventRow {
   longitude: number | null;
   instagram_account: string | null;
   instagram_post_url: string | null;
+  owner_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -68,8 +71,8 @@ const stmt = {
   insertEvent: db.prepare(`
     INSERT INTO events (id, title, date, start_time, end_time, address, room_number,
                         free_items, description, thumbnail, latitude, longitude,
-                        instagram_account, instagram_post_url, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+                        instagram_account, instagram_post_url, owner_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
   updateEvent: db.prepare(`
     UPDATE events SET title = ?, date = ?, start_time = ?, end_time = ?, address = ?,
                       room_number = ?, free_items = ?, description = ?, thumbnail = ?,
@@ -110,6 +113,7 @@ function toRecord(row: EventRow, pictures: PictureRow[]): EventRecord {
     longitude: row.longitude,
     instagramAccount: row.instagram_account ?? null,
     instagramPostUrl: row.instagram_post_url ?? null,
+    ownerId: row.owner_id ?? null,
     thumbnail: row.thumbnail,
     pictures: pictures.map((p) => ({ id: p.id, filename: p.filename })),
     createdAt: row.created_at,
@@ -189,6 +193,7 @@ export function createEvent(
     instagramAccount: null,
     instagramPost: null,
   },
+  ownerId: string | null = null,
 ): EventRecord {
   const id = randomUUID();
   const now = new Date().toISOString();
@@ -208,6 +213,7 @@ export function createEvent(
       fields.longitude,
       source.instagramAccount,
       source.instagramPost?.url ?? null,
+      ownerId,
       now,
       now,
     );

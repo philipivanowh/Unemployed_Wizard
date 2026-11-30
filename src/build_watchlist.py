@@ -8,20 +8,17 @@ Where candidate accounts come from:
   directory  instagram.com links on club directory pages (config.DIRECTORY_PAGES)
   hashtags   @mentions in posts using config.HASHTAGS
 
-Each candidate is then vetted with one Graph API call: its recent captions are read, and it's
-added if enough of them offer free food, it posted recently, and it mentions McGill or Montreal
-(see config.py for the thresholds and word lists). Accounts from the backend or --add only have
-to be readable (business or creator accounts). The mentions of every account that gets added
-join the queue as well, so the list grows outward from accounts that work.
+Found accounts join the watchlist as "candidates" at once, without any Graph API call. The
+discovery loop mixes a few candidates into each pass (config.DISCOVERY_CANDIDATES_PER_PASS), and
+that scrape is also the vetting: update_from_cache() then makes a candidate "active" if its
+captions offer free food (and it mentions McGill or Montreal, unless a club directory or the
+backend listed it), or "rejected" if they don't (see config.py for the thresholds and word lists).
+The @mentions of every active account become candidates too, so the list grows outward from
+accounts that work. With --retire, active accounts that stopped posting food are retired.
 
-Watched accounts aren't fetched again: their @mentions and food-post rate come from the posts
-the discovery loop already fetched (config.RECENT_POSTS_FILE). With --retire, accounts that
-stopped posting food are retired.
-
-Kept deliberately slow, because Meta cancels tokens that look like scrapers: each run makes at
-most config.MAX_API_CALLS calls and adds at most config.MAX_NEW_ACCOUNTS_PER_RUN accounts, runs
-at most once every config.MIN_HOURS_BETWEEN_RUNS hours, and stops adding at
-config.MAX_WATCHED_ACCOUNTS. All Graph API calls also share the limits in throttle.py.
+Only --add (vets the named accounts on the spot) and config.HASHTAGS call the Graph API here,
+at most config.MAX_API_CALLS calls a run. The club directory pages are read at most once every
+config.MIN_HOURS_BETWEEN_RUNS hours. All Graph API calls share the limits in throttle.py.
 
     python src/build_watchlist.py                 # one run
     python src/build_watchlist.py --dry-run       # show what would change, save nothing
@@ -29,8 +26,7 @@ config.MAX_WATCHED_ACCOUNTS. All Graph API calls also share the limits in thrott
     python src/build_watchlist.py --retire
     python src/build_watchlist.py --list          # print the watchlist and exit
 
-Results go to config.WATCHLIST_FILE. The discovery loop rereads it on every pass, so both can
-run at the same time. Candidates a run doesn't get to wait for the next one. Within
+Results go to config.WATCHLIST_FILE. The discovery loop rereads it on every pass. Within
 MIN_HOURS_BETWEEN_RUNS, --add still works but only checks the accounts you name.
 """
 import argparse
@@ -109,6 +105,10 @@ def days_since(stamp):
 class StopRun(Exception):
     """Out of API calls, or an error that would hit every call (token, rate limit)."""
 
+    def __init__(self, message, blocked=False):
+        super().__init__(message)
+        self.blocked = blocked  # Instagram refused us: the run didn't really happen
+
 
 def short_error(error):
     return error.message[:200]
@@ -129,6 +129,8 @@ class Builder:
         self.found_via = {}  # username -> sources this run
         self.done = set()  # vetted or refreshed this run
         self.changes = []  # (username, old status, new status, reason)
+        self.candidates = sum(1 for a in accounts.values() if a.get("status") == "candidate")
+        self.no_room = 0  # candidates not added: config.MAX_CANDIDATES reached
 
     # --- Graph API, within the budget ----------------------------------------
 
@@ -142,7 +144,7 @@ class Builder:
             return fn(*args, **kwargs)
         except InstagramError as e:
             if e.fatal:  # token, rate limit or connection: not this account's fault
-                raise StopRun(f"Instagram stopped us (HTTP {e.status}): {short_error(e)}")
+                raise StopRun(f"Instagram stopped us (HTTP {e.status}): {short_error(e)}", blocked=True)
             raise
 
     # --- candidates ----------------------------------------------------------
@@ -154,7 +156,7 @@ class Builder:
         entry = self.accounts.get(username)
         if entry is None:
             return True
-        if entry.get("status") == "active":
+        if entry.get("status") in ("active", "candidate"):
             return False
         return days_since(entry.get("checked_at")) >= config.RECHECK_DAYS
 
@@ -165,8 +167,17 @@ class Builder:
         self.found_via.setdefault(u, set()).add(source)
         if force:
             self.forced.add(u)
-        if force or self.is_due(u):
             heapq.heappush(self.queue, (priority, next(self.order), u))
+        elif self.is_due(u):
+            self.add_candidate(u, source)
+
+    def add_candidate(self, username, source):
+        """Put an account on the list to be vetted by the discovery loop's next scrape of it."""
+        if self.candidates >= config.MAX_CANDIDATES:
+            self.no_room += 1
+            return
+        self.candidates += 1
+        self.record(username, "candidate", f"found via {source}", sources=[source])
 
     def offer_mentions(self, profile_user, posts):
         for post in posts:
@@ -281,33 +292,60 @@ class Builder:
             self.added += 1
             self.offer_mentions(username, profile["posts"])
 
-    def refresh_watched(self):
-        """Update watched accounts from the posts the discovery loop already fetched, without any
-        API call: their @mentions join the queue, and their food-post rate is recorded."""
+    def refresh_from_cache(self):
+        """Update watched accounts and candidates from the posts the discovery loop already fetched,
+        without any API call: candidates are judged, food-post rates recorded, and the @mentions of
+        active accounts become candidates."""
         cache = watchlist.recent_posts()
-        watched = sorted(self.seeds | {u for u, a in self.accounts.items() if a.get("status") == "active"})
-        for username in watched:
+        listed = self.seeds | {u for u, a in self.accounts.items() if a.get("status") in ("active", "candidate")}
+        for username in sorted(listed):
             cached = cache.get(username)
             entry = self.accounts.get(username, {})
             if not cached or entry.get("refreshed_from") == cached.get("fetched_at"):
                 continue  # nothing new since last time
             self.done.add(username)
             posts = cached.get("posts", [])
-            self.offer_mentions(username, posts)
             stats = {**self.stats_for({"posts": posts}), "refreshed_from": cached.get("fetched_at")}
             n, food = stats["posts_checked"], stats["food_posts"]
             if username in self.seeds:
                 self.record(username, "active", "in config.WATCHLIST", stats, ["config"])
+            elif entry.get("status") == "candidate":
+                self.judge_candidate(username, entry, stats)
             elif self.retire and n >= config.RETIRE_AFTER_POSTS and food == 0:
                 self.record(username, "retired", f"no food posts in its last {n}", stats)
             elif self.retire and days_since(stats["last_post_at"]) > config.MAX_INACTIVE_DAYS:
                 self.record(username, "retired", f"no posts since {(stats['last_post_at'] or '?')[:10]}", stats)
             else:
                 self.record(username, "active", entry.get("reason", ""), stats)
+            if self.accounts[username]["status"] == "active":
+                self.offer_mentions(username, posts)
             log.debug("%-30s refreshed from cache: %d food posts in its last %d", username, food, n)
 
-    def watched_found(self):
-        return sum(1 for u, a in self.accounts.items() if a.get("status") == "active" and u not in self.seeds)
+    def judge_candidate(self, username, entry, stats):
+        """A candidate's verdict from its scraped captions (see config.CANDIDATE_*)."""
+        n, food = stats["posts_checked"], stats["food_posts"]
+        sources = set(entry.get("sources", []))
+        trusted = sources & TRUSTED_SOURCES
+        if trusted:
+            status, reason = "active", f"{'/'.join(sorted(trusted))}; {food} food posts in its last {n}"
+        elif not n:
+            status, reason = "rejected", "no posts"
+        elif days_since(stats["last_post_at"]) > config.MAX_INACTIVE_DAYS:
+            status, reason = "rejected", f"no posts since {stats['last_post_at'][:10]}"
+        elif config.REQUIRE_LOCAL and not (stats["local"] or "directory" in sources):
+            status, reason = "rejected", "doesn't mention McGill or Montreal"
+        elif food >= config.CANDIDATE_MIN_FOOD_POSTS:
+            status, reason = "active", f"{food} food posts in its last {n}"
+        elif n >= config.CANDIDATE_VERDICT_POSTS:
+            status, reason = "rejected", f"no food posts in its last {n}"
+        else:
+            status, reason = "candidate", f"no food posts in its last {n} yet"
+        if status != "candidate":
+            self.candidates -= 1
+            stats = {**stats, "checked_at": now_iso()}
+        self.record(username, status, reason, stats)
+        if status != "candidate":
+            log.info("%-30s %-8s %s", username, status, reason)
 
     # --- a run ---------------------------------------------------------------
 
@@ -318,21 +356,24 @@ class Builder:
         if discover:
             self.from_backend()
             self.from_directories()
-            self.refresh_watched()
+            self.refresh_from_cache()
             self.from_hashtags()
+        # Only accounts named with --add are vetted here (one API call each); everything else
+        # became a candidate for the discovery loop to vet as it scrapes.
         while self.queue:
             _, _, username = heapq.heappop(self.queue)
-            if username in self.done:
-                continue
-            if username not in self.forced:
-                if not discover:
-                    continue
-                if self.added >= config.MAX_NEW_ACCOUNTS_PER_RUN:
-                    raise StopRun(f"added {self.added} accounts, the most per run (config.MAX_NEW_ACCOUNTS_PER_RUN)")
-                if self.watched_found() >= config.MAX_WATCHED_ACCOUNTS:
-                    raise StopRun(f"the watchlist is full ({config.MAX_WATCHED_ACCOUNTS} found accounts, "
-                                  "config.MAX_WATCHED_ACCOUNTS); use --retire or raise the limit")
-            self.vet(username)
+            if username not in self.done:
+                self.vet(username)
+
+
+def update_from_cache(retire=False):
+    """Judge candidates and refresh watched accounts from the posts the discovery loop has just
+    fetched; @mentions of active accounts become candidates. No network calls. The discovery loop
+    calls this after scraping. Returns the changes [(username, old status, new status, reason)]."""
+    builder = Builder(watchlist.load(), 0, retire)
+    builder.refresh_from_cache()
+    watchlist.save(builder.accounts)
+    return builder.changes
 
 
 def print_list(accounts):
@@ -387,6 +428,10 @@ def main(argv=None):
         builder.run(args.add, discover)
     except StopRun as e:
         log.warning("stopping early: %s", e)
+        if e.blocked:
+            # A bad token or a rate limit: don't count this as today's run, so the next one
+            # isn't put off a whole day once the token is fixed.
+            discover = False
     except KeyboardInterrupt:
         log.warning("interrupted; keeping what was found so far")
     finally:
@@ -394,13 +439,18 @@ def main(argv=None):
             watchlist.save(builder.accounts, last_run=now_iso() if discover else None)
 
     added = [c for c in builder.changes if c[2] == "active"]
-    print(f"\n{len(added)} account(s) added, {builder.calls_made} API call(s) used"
+    found = [c for c in builder.changes if c[2] == "candidate" and c[1] != "candidate"]
+    print(f"\n{len(added)} account(s) made active, {len(found)} new candidate(s), {builder.calls_made} API call(s) used"
           + (", nothing saved (--dry-run)" if args.dry_run else f", saved to {config.WATCHLIST_FILE}"))
     for username, old, new, reason in builder.changes:
-        print(f"  {old or 'new':<11} -> {new:<11} {username:<30} {reason}")
-    waiting = len({u for _, _, u in builder.queue} - builder.done)
-    if waiting:
-        print(f"{waiting} candidate(s) left for the next run")
+        if new != "candidate":
+            print(f"  {old or 'new':<11} -> {new:<11} {username:<30} {reason}")
+    if found:
+        print(f"  {len(found)} candidate(s) added; the discovery loop vets them as it scrapes them")
+    if builder.no_room:
+        print(f"  {builder.no_room} more not added: {config.MAX_CANDIDATES} candidates are waiting already "
+              "(config.MAX_CANDIDATES)")
+    print(f"{builder.candidates} candidate(s) waiting in total")
 
 
 if __name__ == "__main__":

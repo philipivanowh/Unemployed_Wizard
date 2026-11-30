@@ -3,19 +3,21 @@
 config.WATCHLIST_FILE (data/watchlist.json) looks like:
 
     {"accounts": {"someclub": {
-        "status": "active",          # active | rejected | unavailable | retired
+        "status": "active",          # active | candidate | rejected | unavailable | retired
         "reason": "4 food posts in its last 30",
         "sources": ["@otherclub", "directory"],   # where it was found
         "name": "Some Club", "followers": 812,
         "posts_checked": 30, "food_posts": 4, "last_post_at": "2026-11-20T18:00:00+00:00",
         "checked_at": "...", "added_at": "..."}}}
 
-Only "active" accounts are checked by the discovery loop. The others are remembered so they
-aren't looked at again before config.RECHECK_DAYS.
+The discovery loop scrapes a random sample of "active" and "candidate" accounts on each pass
+(pick_accounts). The others are remembered so they aren't looked at again before config.RECHECK_DAYS.
 """
 import json
 import os
+import random
 import time
+from datetime import datetime, timezone
 
 import config
 
@@ -90,11 +92,63 @@ def recent_posts():
     return _read(config.RECENT_POSTS_FILE)
 
 
-def active_usernames():
-    """What the discovery loop checks: config.WATCHLIST, then at most config.MAX_WATCHED_ACCOUNTS
-    saved active accounts, the ones with the most food posts first."""
-    seeds = [normalize(u) for u in config.WATCHLIST]
-    saved = load()
-    found = sorted((u for u, a in saved.items() if a.get("status") == "active" and u not in seeds),
-                   key=lambda u: -(saved[u].get("food_posts") or 0))
-    return list(dict.fromkeys(seeds + found[:config.MAX_WATCHED_ACCOUNTS]))
+# --- which accounts a discovery pass scrapes ----------------------------------
+
+# How much likelier an account is to be picked, by what's known about it.
+PICK_WEIGHT = {"seed": 3, "food": 3, "active": 2, "candidate": 1}
+# Time since an account was last scraped multiplies its weight, up to this many hours, so every
+# account's turn comes round, and the ones waiting longest go first.
+STALE_CAP_HOURS = 7 * 24
+
+
+def pool():
+    """{username: kind} of every account the discovery loop may scrape: config.WATCHLIST ("seed"),
+    active accounts ("food" if they've posted food, else "active") and candidates."""
+    out = {normalize(u): "seed" for u in config.WATCHLIST}
+    for u, a in load().items():
+        if u in out:
+            continue
+        if a.get("status") == "active":
+            out[u] = "food" if (a.get("food_posts") or 0) > 0 else "active"
+        elif a.get("status") == "candidate":
+            out[u] = "candidate"
+    return out
+
+
+def _hours_since(stamp):
+    try:
+        when = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return STALE_CAP_HOURS  # never scraped
+    return (datetime.now(timezone.utc) - when).total_seconds() / 3600
+
+
+def pick_accounts(count, max_candidates):
+    """A random sample of `count` accounts from the pool, at most `max_candidates` of them
+    candidates. Weighted (PICK_WEIGHT x hours since last scraped), drawn without repeats.
+    Returns [(username, kind)]."""
+    fetched = recent_posts()
+    keyed = []
+    for username, kind in pool().items():
+        hours = min(STALE_CAP_HOURS, _hours_since(fetched.get(username, {}).get("fetched_at")))
+        weight = PICK_WEIGHT[kind] * max(hours, 0.25)
+        # Efraimidis-Spirakis: the top `count` keys are a weighted sample without replacement.
+        keyed.append((random.random() ** (1 / weight), username, kind))
+    keyed.sort(reverse=True)
+    picked, candidates = [], 0
+    for _, username, kind in keyed:
+        if kind == "candidate":
+            if candidates >= max_candidates:
+                continue
+            candidates += 1
+        picked.append((username, kind))
+        if len(picked) >= count:
+            break
+    return picked
+
+
+def update_account(username, **fields):
+    """Change one saved account (e.g. status="unavailable"), keeping everything else."""
+    accounts = load()
+    accounts[normalize(username)] = {**accounts.get(normalize(username), {}), **fields}
+    save(accounts)

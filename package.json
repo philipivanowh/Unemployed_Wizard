@@ -9,8 +9,8 @@
     "node": ">=23.6"
   },
   "scripts": {
-    "dev": "npm run build:frontend && (tsc -p tsconfig.frontend.json --watch --preserveWatchOutput & node --watch src/index.ts)",
-    "start": "npm run build:frontend && node src/index.ts",
+    "dev": "npm run build:frontend && (tsc -p tsconfig.frontend.json --watch --preserveWatchOutput & node --env-file-if-exists=.env --watch src/index.ts)",
+    "start": "npm run build:frontend && node --env-file-if-exists=.env src/index.ts",
     "build": "tsc && npm run build:frontend",
     "build:frontend": "tsc -p tsconfig.frontend.json",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.frontend.json --noEmit"

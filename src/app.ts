@@ -2,17 +2,24 @@ import cors from "cors";
 import express, { type ErrorRequestHandler } from "express";
 import multer from "multer";
 import { ZodError } from "zod";
+import { authRouter } from "./auth.ts";
 import { config } from "./config.ts";
 import { HttpError } from "./errors.ts";
 import { eventsRouter } from "./events/routes.ts";
 import { geocodeRouter } from "./geocode-route.ts";
 import { instagramRouter } from "./instagram-route.ts";
 import { mapDataRouter } from "./mapdata.ts";
+import { scraperStatus } from "./scraper-worker.ts";
+import { requireAdmin } from "./settings.ts";
 import { settingsRouter } from "./settings-route.ts";
 import { walkwaysRouter } from "./walkways.ts";
 
 export function createApp() {
   const app = express();
+  if (config.trustProxy) {
+    const hops = Number(config.trustProxy);
+    app.set("trust proxy", Number.isFinite(hops) ? hops : config.trustProxy);
+  }
 
   app.use(cors({ origin: config.corsOrigin }));
   app.use(express.json({ limit: "1mb" }));
@@ -43,8 +50,12 @@ export function createApp() {
         "GET    /api/geocode/suggest?q=partial address or McGill building",
         "GET    /api/instagram/accounts",
         "GET    /api/instagram/accounts/:username   (URLs of its posts already uploaded)",
+        "POST   /api/auth/login   { username, password }: logs in, or makes the account",
+        "POST   /api/auth/logout",
+        "GET    /api/auth/me",
         "GET    /api/settings",
         "PUT    /api/settings   (admin: X-Admin-Key header)",
+        "GET    /api/scraper   (admin: the scraper's state and recent log)",
         "GET    /api/health",
       ],
     });
@@ -54,12 +65,17 @@ export function createApp() {
     res.json({ ok: true });
   });
 
+  app.use("/api/auth", authRouter);
   app.use("/api/events", eventsRouter);
   app.use("/api/walkways", walkwaysRouter);
   app.use("/api/mapdata", mapDataRouter);
   app.use("/api/geocode", geocodeRouter);
   app.use("/api/settings", settingsRouter);
   app.use("/api/instagram", instagramRouter);
+  // The scraper's state and recent log (it runs unattended inside this server; admin only).
+  app.get("/api/scraper", requireAdmin, (_req, res) => {
+    res.set("Cache-Control", "no-store").json(scraperStatus());
+  });
 
   app.use((_req, res) => {
     res.status(404).json({ error: "Not found" });

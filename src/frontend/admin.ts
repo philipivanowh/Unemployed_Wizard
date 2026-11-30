@@ -1,4 +1,8 @@
-// Edit access, shared by the map and the Add Event page.
+// Edit access and logins, shared by the map, the Add Event page and the login page.
+//
+// Adding an event, and editing or removing one, needs a login (/login.html: a username and a
+// password; a new username makes the account). Users can change the events they added; the admin
+// account can change all of them. The session is a cookie, so fetch() sends it by itself.
 //
 // The admin "backdoor": open any page once with ?admin=<key> (the server prints a link with
 // the key at startup, or use your ADMIN_KEY). This browser then remembers the key and sends
@@ -11,8 +15,64 @@ interface EditAccess {
   publicEditing: boolean;
   /** This browser has a valid admin key. */
   admin: boolean;
-  /** This browser may add, edit and remove events right now. */
+  /** This browser may add events (and change its own) right now. */
   canEdit: boolean;
+  /** Who is logged in, or null. */
+  user: { username: string; isAdmin: boolean } | null;
+}
+
+/** A path on this site to go back to after logging in; anything else becomes "/". */
+function safeNext(next: string | null): string {
+  return next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\") ? next : "/";
+}
+
+/** The login page, coming back to `next` (default: this page) afterwards. */
+function loginUrl(next: string = location.pathname + location.search): string {
+  return `/login.html?next=${encodeURIComponent(safeNext(next))}`;
+}
+
+function goToLogin(next?: string): void {
+  location.href = loginUrl(next);
+}
+
+async function logOut(): Promise<void> {
+  await fetch("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+}
+
+/**
+ * "alice · Log out" (or "Log in") in a page's header. `linkClass` styles the link like the
+ * header's other links. Updates in place when called again.
+ */
+function mountUserBadge(container: HTMLElement | null, access: EditAccess, linkClass = ""): void {
+  if (!container) return;
+  let badge = document.getElementById("user-badge");
+  if (!badge) {
+    badge = document.createElement("span");
+    badge.id = "user-badge";
+    container.append(badge);
+  }
+  badge.replaceChildren();
+  if (access.user) {
+    const name = document.createElement("span");
+    name.className = "user-name";
+    name.textContent = access.user.isAdmin ? `${access.user.username} (admin)` : access.user.username;
+    const out = document.createElement("a");
+    out.href = "#";
+    out.className = linkClass;
+    out.textContent = "Log out";
+    out.addEventListener("click", async (e) => {
+      e.preventDefault();
+      await logOut();
+      location.reload();
+    });
+    badge.append(name, out);
+  } else {
+    const login = document.createElement("a");
+    login.href = loginUrl();
+    login.className = linkClass;
+    login.textContent = "Log in";
+    badge.append(login);
+  }
 }
 
 const ADMIN_KEY_STORAGE = "freeEvents.adminKey";
@@ -70,7 +130,7 @@ async function fetchEditAccess(): Promise<EditAccess> {
     return access;
   } catch (err) {
     console.warn("Couldn't check edit access", err);
-    return { publicEditing: true, admin: false, canEdit: true };
+    return { publicEditing: true, admin: false, canEdit: false, user: null };
   }
 }
 
@@ -140,8 +200,9 @@ function mountAdminBar(access: EditAccess, onChange: (access: EditAccess) => voi
       toggle.disabled = false;
     }
   });
-  leave.addEventListener("click", () => {
+  leave.addEventListener("click", async () => {
     forgetAdminKey();
+    if (access.user?.isAdmin) await logOut(); // admin by logging in, not by key
     location.reload();
   });
 

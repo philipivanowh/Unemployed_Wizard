@@ -21,3 +21,11 @@ export async function backfillEventCoordinates(): Promise<void> {
   }
   console.log(`Geocoded ${found} of ${missing.length} events that had no location`);
 }
+
+/** Runs the backfill now and then every hour, so an event saved while the geocoder was down
+ *  (or before a geocoding fix) gets its pin without waiting for a restart. */
+export function startCoordinateBackfill(): void {
+  const run = () => backfillEventCoordinates().catch((err) => console.warn("Geocoding backfill failed", err));
+  void run();
+  setInterval(run, 60 * 60_000).unref();
+}

@@ -1,9 +1,9 @@
 # Unemployed_Wizard
 
-McGill Free Food Tracker app that scrape Instagram and Facebook post using 3 Models of AI
-MoonshotAI:vision model that analyze the post image and get event info
-JEV AI: a System one model that chooses whether this post contains free things or not
-KIMI: Summarize the analysis and put it into a json file.
+McGill Free Food Tracker app that scrapes Instagram posts and turns the ones offering free food into events.
+By default each post is read by one free vision model (Gemini's free tier, with Mistral or OpenRouter as fallbacks).
+The older paid pipeline still works: PaddleOCR reads the image, Jev decides whether the post offers something free,
+and Kimi extracts the event as JSON.
 
 
 ## Setup
@@ -11,16 +11,23 @@ KIMI: Summarize the analysis and put it into a json file.
 Requires **Node.js 23.6+**. `npm install`
 The browser code in `src/frontend/` does get compiled, which `npm run dev` and `npm start` do for you.
 
-Open two terminal 
-
-Build the frontend
 ```sh
-npm start          # builds the frontend, then runs node src/index.ts
+pip install -r src/requirements.txt   # once, for the scraper
+npm start          # builds the frontend, then runs node src/index.ts (and the scraper)
 ```
 
-Run the Scraper
-`cd unemployed_wizard/src`
-`python discovery.py`
+**The scraper runs by itself.** When `IG_ACCESS_TOKEN` is set, the server starts the Python scraper
+(`src/worker.py`) as a child process. The scraper runs the discovery loop, and builds the watchlist once a day
+between passes. The server restarts it if it crashes, and points it at itself with the admin key, so it can add
+events even when visitor editing is off. Its output appears in the server log as `[scraper] …`, and admins can
+see its state and recent log at `GET /api/scraper` (with the `X-Admin-Key` header). It also needs a parser key:
+`GEMINI_API_KEY` is free (see [src/readme.md](src/readme.md#parser-apis)). Set `SCRAPER=off` to run it by hand
+instead (`python src/discovery.py`). Only one discovery loop can run at a time, so starting one by hand while the
+server's is running stops with an error.
+
+To deploy, the server needs Node and Python. The [Dockerfile](Dockerfile) has both. Keep `data/` and `uploads/`
+on a persistent disk. [docker-compose.yml](docker-compose.yml) also runs a self-hosted model (Ollama with
+Qwen3-VL), so the parser needs no API keys and has no quotas.
 
 You can run it from any folder (`node src/index.ts`, or `node index.ts` inside `src/`).
 The `data/` and `uploads/` folders are always created in the project root.
@@ -37,8 +44,17 @@ Environment variables (all optional):
 | `GEOCODER_USER_AGENT` | `UnemployedWizard/0.1 (…)` | Identifies the app to the geocoder; add contact info for production |
 | `GEOCODER_BBOX` | `-73.98,45.40,-73.47,45.71` | Only match places in this box (`minLon,minLat,maxLon,maxLat`; Montreal by default; empty = anywhere) |
 | `GEOCODER_CENTER` | `45.5048,-73.5772` | When several places match, use the one nearest this point (`lat,lon`; McGill by default) |
+| `ADMIN_USERNAME` | `admin` | The admin login, which can edit and remove every event (see [Logins](#logins)) |
+| `ADMIN_PASSWORD` | generated on first start, printed once | Its password; set it and restart to change it |
+| `USER_GRACE_HOURS` | `24` | A login with no upcoming events is deleted after this long without being used |
+| `TRUST_PROXY` | none | Set to `1` behind a reverse proxy (nginx, Caddy, …), so login limits see visitors' real IPs |
+| `TZ` | the system's | Time zone for "today" (use `America/Montreal`) |
 | `ADMIN_KEY` | generated, saved in the database | Key that unlocks the admin controls (see [Turning editing on and off](#turning-editing-on-and-off)) |
 | `OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Overpass server for walkway data (`off` disables it) |
+| `SCRAPER` | `auto` | Run the scraper inside the server: `auto` (when `IG_ACCESS_TOKEN` is set), `on` or `off` |
+| `PYTHON` | `python3` (`python` on Windows) | Python interpreter for the scraper, e.g. a virtualenv's |
+| `IG_ACCESS_TOKEN` | none | Instagram Graph API token for the scraper |
+| `GEMINI_API_KEY`, … | none | The scraper's parser keys (see [src/readme.md](src/readme.md#parser-apis)) |
 
 ## Frontend
 
@@ -53,8 +69,9 @@ Environment variables (all optional):
   clockwise) in `area.ts` to rotate it; moving it also moves the hand edits in `public/map-edits.json`. Rotation uses the
   [leaflet-rotate](https://github.com/Raruto/leaflet-rotate) add-on, which is licensed **GPL-3.0**.
 - **Edit / Remove**: each event's popup has an **Edit** button, which opens the event in the add-event form, and a
-  **Remove** button, which asks once more before deleting. Both appear only when editing is allowed
-  (see [Turning editing on and off](#turning-editing-on-and-off)).
+  **Remove** button, which asks once more before deleting. Logged-in users see them only on events they added (the
+  admin sees them on all). Visitors who aren't logged in see them too, and they lead to the login page (see
+  [Logins](#logins)).
 - **Townspeople**: pixel-art people walk the area's real paths and streets on a daily routine. They stay inside the
   area outline (`area-data.ts`), which is where walkway data is loaded. Crowds only gather at events inside it.
   - `npc.ts`: the sprites. Each person is built from 10 features (skin, eyes, hair, facial hair, top, bottoms,
@@ -78,15 +95,38 @@ Environment variables (all optional):
   `/add-event.html?edit=<id>` (the popup's **Edit** button), it loads that event and **Save changes** updates it.
   Clearing a field (end time, room, description, free items) or removing the photo clears it on the event.
 
+### Logins
+
+Adding an event, and editing or removing one, needs a login. **Add event**, and **Edit** or **Remove** in a
+popup, send visitors who aren't logged in to `/login.html`, then back to where they were.
+
+- **No sign-up step.** Logging in with a username nobody has yet makes the account. A taken username with the wrong
+  password says so, and suggests picking another name. Usernames are 3–30 letters, numbers, `.`, `_` or `-`
+  (case doesn't matter), and passwords are at least 6 characters. Passwords are stored as scrypt hashes, and the
+  session is an httpOnly cookie that lasts 30 days.
+- **Owners.** Events remember who added them. Users see **Edit** and **Remove** only on their own events, and the
+  server refuses changes to anyone else's (`403`). Events from the scraper, or added before logins existed, have no
+  owner, so only the admin can change them.
+- **The admin account** (`ADMIN_USERNAME`, default `admin`) can edit and remove every event, and gets the admin bar.
+  On first start the server prints a generated password once. Set `ADMIN_PASSWORD` and restart to choose your own.
+  The admin account is never deleted.
+- **Old logins are deleted.** Every hour, and at startup, a login is deleted once none of its events is upcoming
+  (all of them passed or were removed) and it hasn't been used for `USER_GRACE_HOURS` (24). The grace period gives
+  someone who just logged in time to add an event. Their past events stay, without an owner. "Upcoming" means today
+  or later, by the server's date, so set `TZ=America/Montreal`.
+- Wrong passwords are limited to 10 per username per 15 minutes, and new accounts to 30 per IP per hour.
+- The scraper still uses the admin key (`X-Admin-Key`); the server passes it to its scraper automatically. Running
+  `discovery.py` by hand now needs `ADMIN_KEY` set, because visitors who aren't logged in can't add events.
+
 ### Turning editing on and off
 
 Visitors can add, edit and remove events by default. An admin can switch that off for everyone else:
 
 1. At startup the server prints an admin link: `Admin: http://localhost:3000/?admin=<key>`. Open it once. The key
    is saved in that browser and removed from the address bar.
-2. An **Admin** bar appears at the bottom of the map and the add-event page. Its **On/Off** button switches visitor
-   editing. When it's off, visitors don't see the Edit/Remove buttons or the "Add event" link, and the add-event
-   page tells them it's turned off.
+2. An **Admin** bar appears at the bottom of the map and the add-event page (also when logged in as the admin
+   account). Its **On/Off** button switches whether logged-in users may add events and change their own. When it's
+   off, only the admin can, and the "Add event" link is hidden from everyone else.
 3. Admins can always add, edit and remove, whatever the switch says. **Exit admin** (or opening `?admin=off`)
    forgets the key in that browser.
 
@@ -188,13 +228,18 @@ address can't be found, both coordinates are `null`. At startup the server retri
 | `PATCH`  | `/api/events/:id`                       | Edit an event (partial)         |
 | `DELETE` | `/api/events/:id`                       | Delete an event and its images  |
 | `DELETE` | `/api/events/:id/pictures/:pictureId`   | Delete one extra picture        |
-| `GET`    | `/api/settings`                         | `{ publicEditing, admin, canEdit }` for the caller |
+| `POST`   | `/api/auth/login`                       | `{ username, password }`: logs in, or makes the account. `401` wrong password |
+| `POST`   | `/api/auth/logout`                      | Ends the session                |
+| `GET`    | `/api/auth/me`                          | `{ user: { username, isAdmin } \| null }` |
+| `GET`    | `/api/settings`                         | `{ publicEditing, admin, canEdit, user }` for the caller |
 | `PUT`    | `/api/settings`                         | Admin only: `{ "publicEditing": true \| false }` |
 | `GET`    | `/api/instagram/accounts/:username`     | Links to the account's posts already uploaded (see [Instagram sources](#instagram-sources)) |
 | `GET`    | `/api/instagram/accounts`               | Every Instagram account events came from |
 
-When visitor editing is off, the `POST`, `PATCH` and `DELETE` routes above need the admin key in an
-`X-Admin-Key` header and otherwise answer `403`.
+The `POST`, `PATCH` and `DELETE` event routes need a login (`401` without one). `PATCH` and `DELETE` also need
+the caller to own the event or be the admin (`403`). Events in responses have `editable`: whether the caller may
+change them. The admin key in an `X-Admin-Key` header counts as the admin. When visitor editing is off, only
+the admin may make changes.
 
 `POST` and `PATCH` accept `multipart/form-data` (needed for images) or JSON.
 

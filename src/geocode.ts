@@ -69,28 +69,87 @@ export function geocodingEnabled(): boolean {
  * town) would be worse than no pin.
  */
 export async function geocodeAddress(address: string): Promise<Coordinates | null> {
-  const query = address.trim();
+  // Rooms and floors aren't places: "3459 McTavish St, Room M3-37F" matches nothing as a whole.
+  const query = stripRooms(address.trim()) || address.trim();
   if (!query) return null;
-  // "Trottier", "SSMU", "Trottier Building, 3630 University St": a McGill building we know.
-  const building = findMcGillBuilding(query);
-  if (building) {
-    return { latitude: building.latitude, longitude: building.longitude, label: buildingAddressLine(building) };
+  // Just "McGill University" (or "McGill, Montreal"): the main campus, not whatever small place
+  // with "McGill" and "University" in its name or street is nearest.
+  const parts = query.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.every((p) => GENERIC_PART.test(p)) && /mcgill/i.test(query) && config.geocoderCenter) {
+    return { ...config.geocoderCenter, label: "McGill University, 845 Sherbrooke St W" };
   }
-  if (!geocodingEnabled()) return null;
-  try {
-    const queries = [query];
-    const french = frenchStreetVariant(query);
-    if (french) queries.push(french);
-
-    const candidates: Candidate[] = [];
-    for (const q of queries) candidates.push(...(await photonSearch(q)));
-
-    const best = pickBest(query, candidates);
-    return best ? { latitude: best.latitude, longitude: best.longitude, label: best.label } : null;
-  } catch (err) {
-    console.warn(`Geocoding failed for "${address}":`, err instanceof Error ? err.message : err);
-    return null;
+  let failure: unknown = null;
+  // Most precise first; the first one that finds something wins (see lookupAttempts).
+  for (const text of lookupAttempts(query)) {
+    // "Trottier", "SSMU", "Trottier Building, 3630 University St": a McGill building we know.
+    const building = findMcGillBuilding(text);
+    if (building) {
+      return { latitude: building.latitude, longitude: building.longitude, label: buildingAddressLine(building) };
+    }
+    if (!geocodingEnabled()) continue;
+    try {
+      const candidates: Candidate[] = [];
+      for (const q of [text, frenchStreetVariant(text)]) if (q) candidates.push(...(await photonSearch(q)));
+      const best = pickBest(text, candidates);
+      if (best) return { latitude: best.latitude, longitude: best.longitude, label: best.label };
+    } catch (err) {
+      failure = err; // a timeout on one attempt shouldn't stop the others
+    }
   }
+  if (failure) {
+    // Not cached: the hourly backfill tries again (events/coordinates.ts).
+    console.warn(`Geocoding failed for "${address}":`, failure instanceof Error ? failure.message : failure);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Making loosely written addresses findable
+//
+// Addresses typed by people, or read off posters by the scraper's parser, carry extras the
+// geocoder can't match: "Gerts Bar, McGill University", "3459 McTavish St, Room M3-37F",
+// "SSMU Ballroom, 3480 McTavish". So the address is tried whole, then part by part.
+
+/** A part that is only a room, floor or unit: "Room M3-37F", "Rm 101", "Salle 2.45", "#204", "3rd floor". */
+const ROOM_PART =
+  /^(?:(?:room|rm|salle|local|suite|ste|unit|apt|floor|fl|level|niveau|[ée]tage)\b\.?\s*#?\s*[\w.-]*|#\s*\w+|\d+(?:st|nd|rd|th|e|er|re)?\s+(?:floor|[ée]tage))$/i;
+/** A room inside a part: "Burnside Hall Room 1B45" -> "Burnside Hall". */
+const ROOM_INLINE = /\s*\b(?:room|rm|salle|local|suite)\.?\s*#?\s*[a-z]?\d[\w.-]*/gi;
+/** Parts that don't narrow anything down inside Montreal. */
+const GENERIC_PART =
+  /^(?:(?:the\s+)?mcgill(?:\s+university)?(?:\s+campus)?|universit[ée]\s+mcgill|montr[ée]al|qc|qu[ée]bec|canada|h\d[a-z]\s*\d[a-z]\d)$/i;
+/** A kind of venue after a name: "Gerts Bar" -> "Gerts", "SSMU Ballroom" -> "SSMU". */
+const VENUE_SUFFIX =
+  /\s+(?:bar|caf[ée]|cafeteria|caf[ée]t[ée]ria|lounge|ballroom|pub|restaurant|auditorium|atrium|lobby|foyer|cafe)$/i;
+
+/** "3459 McTavish St, Room M3-37F" -> "3459 McTavish St". */
+export function stripRooms(address: string): string {
+  return address
+    .split(",")
+    .map((part) => part.replace(ROOM_INLINE, "").trim())
+    .filter((part) => part && !ROOM_PART.test(part))
+    .join(", ");
+}
+
+/**
+ * What to look up, in order: the whole address, then each part on its own (parts with a house
+ * number first, since they're the most precise), then parts without a trailing venue word.
+ * "Gerts Bar, McGill University" -> ["Gerts Bar, McGill University", "Gerts Bar", "Gerts"].
+ */
+export function lookupAttempts(address: string): string[] {
+  const parts = address
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p && !GENERIC_PART.test(p));
+  parts.sort((a, b) => Number(/^\d/.test(b)) - Number(/^\d/.test(a)));
+  const shortened = parts.map((p) => p.replace(VENUE_SUFFIX, "")).filter((p) => p.length >= 3);
+  const seen = new Set<string>();
+  return [address, ...parts, ...shortened].filter((text) => {
+    const key = text.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /**
