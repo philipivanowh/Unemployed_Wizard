@@ -544,6 +544,29 @@
         padding: 8px;
         border: 1px solid var(--border-strong);
       }
+      .shot-message {
+        margin-top: 8px;
+      }
+      .shot-message[data-state="busy"]::before {
+        content: "";
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        margin-right: 8px;
+        border: 2px solid currentColor;
+        border-right-color: transparent;
+        border-radius: 50%;
+        vertical-align: -1px;
+        animation: shot-spin 0.8s linear infinite;
+      }
+      @keyframes shot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .photo-selected a {
+        display: contents;
+      }
       .photo-selected img {
         width: 64px;
         height: 64px;
@@ -802,6 +825,26 @@
 
       <div class="layout">
         <form id="event-form" class="form-card" novalidate>
+          <section class="section" aria-labelledby="s0" id="shot-section">
+            <h2 id="s0">Start from a screenshot <span class="optional-tag">optional</span></h2>
+
+            <div class="field">
+              <label class="dropzone" id="shot-drop">
+                <input class="sr-only" id="screenshot" type="file" accept="image/jpeg,image/png,image/webp,image/gif" aria-labelledby="s0" aria-describedby="shot-hint" />
+                <strong id="shot-cta">Upload a screenshot of the post or poster</strong>
+                <small id="shot-hint">We'll read it and fill in the form for you to check. Drag one here, or paste it with Ctrl+V.</small>
+              </label>
+              <div class="photo-selected" id="shot-selected" hidden>
+                <a id="shot-link" target="_blank" rel="noopener"><img id="shot-preview" alt="The screenshot" /></a>
+                <div class="meta"><div id="shot-name"></div><small id="shot-size"></small></div>
+                <button type="button" class="link-btn" id="shot-reread" hidden>Read again</button>
+                <button type="button" class="link-btn" id="shot-remove">Remove</button>
+              </div>
+              <div class="map-note shot-message" id="shot-message" data-state="idle" role="status" aria-live="polite" hidden></div>
+              <div class="error" id="screenshot-error"></div>
+            </div>
+          </section>
+
           <section class="section" aria-labelledby="s1">
             <h2 id="s1">Event</h2>
 
@@ -886,6 +929,20 @@
             </div>
 
             <div class="field">
+              <label class="label" for="rsvpUrl">RSVP link</label>
+              <input class="input" id="rsvpUrl" name="rsvpUrl" type="url" inputmode="url" maxlength="500" placeholder="e.g. https://forms.gle/…, a Luma or Eventbrite page" autocomplete="off" />
+              <div class="hint">Where people sign up or get tickets, if they have to.</div>
+              <div class="error" id="rsvpUrl-error"></div>
+            </div>
+
+            <div class="field">
+              <label class="label" for="sourceUrl">Link to the post</label>
+              <input class="input" id="sourceUrl" name="sourceUrl" type="url" inputmode="url" maxlength="500" placeholder="e.g. https://www.instagram.com/p/…" autocomplete="off" />
+              <div class="hint">Where the event was announced, so people can check the details. A screenshot above is shown too.</div>
+              <div class="error" id="sourceUrl-error"></div>
+            </div>
+
+            <div class="field">
               <span class="label" id="photo-label">Photo</span>
               <label class="dropzone" id="dropzone">
                 <input class="sr-only" id="thumbnail" name="thumbnail" type="file" accept="image/jpeg,image/png,image/webp,image/gif" aria-labelledby="photo-label" />
@@ -920,6 +977,7 @@
               <p class="meta-row" id="pv-where">Add an address</p>
               <div class="preview-chips" id="pv-items"></div>
               <p class="desc" id="pv-desc" hidden></p>
+              <p class="meta-row" id="pv-links" hidden></p>
               <div class="map-note" id="pv-map" data-state="idle"><span id="pv-map-text">Add a location to place it on the map</span></div>
             </div>
           </article>

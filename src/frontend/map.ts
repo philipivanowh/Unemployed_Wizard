@@ -20,6 +20,13 @@ interface MapEvent {
   thumbnailUrl: string | null;
   latitude: number | null;
   longitude: number | null;
+  /** Where to RSVP or register, if anywhere. */
+  rsvpUrl: string | null;
+  /** Where it was announced: the scraped Instagram post, or a link added by hand. */
+  instagramPostUrl: string | null;
+  sourceUrl: string | null;
+  /** The screenshot it was added from. */
+  sourceScreenshotUrl: string | null;
   /** The viewer may edit or remove it: they added it, or they're the admin. */
   editable: boolean;
 }
@@ -213,6 +220,23 @@ function makeElement<K extends keyof HTMLElementTagNameMap>(
   return element;
 }
 
+/** RSVP, and where the event came from (its post, or the screenshot it was added from). */
+function eventLinks(event: MapEvent): HTMLElement | null {
+  const row = makeElement("p", undefined, "event-links");
+  const link = (text: string, href: string, className?: string) => {
+    const a = makeElement("a", text, className);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    row.append(a);
+  };
+  if (event.rsvpUrl) link("RSVP", event.rsvpUrl, "rsvp");
+  const post = event.instagramPostUrl ?? event.sourceUrl;
+  if (post) link(/instagram\.com/i.test(post) ? "Instagram post" : "Source post", post);
+  if (event.sourceScreenshotUrl) link(post ? "Screenshot" : "Source screenshot", event.sourceScreenshotUrl);
+  return row.childElementCount ? row : null;
+}
+
 /** "Happening now · until 7:00 PM" or "Starts in 12 min", if it applies. */
 function liveBadge(event: LocatedEvent): HTMLElement | null {
   const now = gameClock.now;
@@ -246,6 +270,8 @@ function eventPopup(event: LocatedEvent): HTMLElement {
     const text = event.description.length > 160 ? `${event.description.slice(0, 157)}…` : event.description;
     popup.append(makeElement("p", text));
   }
+  const links = eventLinks(event);
+  if (links) popup.append(links);
   const go = makeElement("button", "Take me there", "take-me-there");
   go.type = "button";
   go.addEventListener("click", () => {

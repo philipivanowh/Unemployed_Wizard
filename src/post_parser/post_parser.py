@@ -64,7 +64,11 @@ class PostParser:
             "address_line_1": "string|null",
             "address_line_2": "string|null",
             "conditions": "string|null",
+            "free_items": ["string"],
+            "rsvp_url": "string|null",
             }
+            free_items lists what is free in short items ("pizza", "coffee"). rsvp_url is a link to
+            RSVP, register or get tickets if one is written out (e.g. "forms.gle/abc"), else null.
             """
 
         # Initialize the Jev and Kimi K3 clients.
@@ -101,24 +105,26 @@ class PostParser:
         max_attempts: int = 5,
         timeout: float = 120,
         polling_time: float = 2,
+        data: bytes = None,
     ) -> str:
-        """Gets the text on an image from its URL using PaddleOCR."""
-        # Check if url is empty:
-        if not url:
-            print("No image in post")
-            return None
+        """Gets the text on an image from its URL (or its bytes, `data`) using PaddleOCR."""
+        if data is None:
+            # Check if url is empty:
+            if not url:
+                print("No image in post")
+                return None
+            # Fetch image from URL.
+            resp = self.requests_session.get(url=url, timeout=15)
+            resp.raise_for_status()
+            data = resp.content
 
         print("Parsing image")
 
-        # Fetch image from URL.
-        resp = self.requests_session.get(url=url, timeout=15)
-        resp.raise_for_status()
-
         # PaddleOCR wants a JPEG. Instagram's images usually are one already; convert the rest.
-        if resp.content[:3] == b"\xff\xd8\xff":
-            jpeg_bytes = resp.content
+        if data[:3] == b"\xff\xd8\xff":
+            jpeg_bytes = data
         else:
-            buffer = np.frombuffer(resp.content, dtype=np.uint8)
+            buffer = np.frombuffer(data, dtype=np.uint8)
             image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
             if image is None:
                 raise ValueError("Could not decode the post's image")
@@ -320,3 +326,18 @@ class PostParser:
                 }
                 """
             return description
+
+    def evaluate_screenshot(self, data: bytes, today: str = None, note: str = "") -> str:
+        """Reads a screenshot a user uploaded to add an event (the image's bytes). No Jev check:
+        the user already decided it's an event. Returns Kimi's JSON string."""
+        content = json.dumps(
+            {
+                "timestamp": today or time.strftime("%Y-%m-%d"),
+                "image_text": [self.__parse_image(None, data=data)],
+                "caption": note or "",
+                "note": "A screenshot a user uploaded to add this event to the map. 'timestamp' is "
+                        "today's date; use it for weekdays and relative dates.",
+            },
+            ensure_ascii=False,
+        )
+        return self.__parse_text(content)

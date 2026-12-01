@@ -14,6 +14,10 @@ export interface EventFields {
   description: string;
   latitude: number | null;
   longitude: number | null;
+  /** Where to RSVP or register (http/https), if anywhere. */
+  rsvpUrl: string | null;
+  /** A link to where the event was announced, added by hand (scraped events have instagramPostUrl). */
+  sourceUrl: string | null;
 }
 
 export interface Picture {
@@ -34,6 +38,8 @@ export interface EventRecord extends EventFields, EventSource {
   /** The user who added it (auth.ts), or null (the scraper, or added before logins). */
   ownerId: string | null;
   thumbnail: string | null;
+  /** Filename of the screenshot the event was added from, if any. */
+  sourceScreenshot: string | null;
   pictures: Picture[];
   createdAt: string;
   updatedAt: string;
@@ -55,6 +61,9 @@ interface EventRow {
   instagram_account: string | null;
   instagram_post_url: string | null;
   owner_id: string | null;
+  rsvp_url: string | null;
+  source_url: string | null;
+  source_screenshot: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -71,12 +80,14 @@ const stmt = {
   insertEvent: db.prepare(`
     INSERT INTO events (id, title, date, start_time, end_time, address, room_number,
                         free_items, description, thumbnail, latitude, longitude,
-                        instagram_account, instagram_post_url, owner_id, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+                        instagram_account, instagram_post_url, owner_id, rsvp_url, source_url,
+                        source_screenshot, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
   updateEvent: db.prepare(`
     UPDATE events SET title = ?, date = ?, start_time = ?, end_time = ?, address = ?,
                       room_number = ?, free_items = ?, description = ?, thumbnail = ?,
-                      latitude = ?, longitude = ?, updated_at = ?
+                      latitude = ?, longitude = ?, rsvp_url = ?, source_url = ?,
+                      source_screenshot = ?, updated_at = ?
     WHERE id = ?`),
   missingCoordinates: db.prepare(
     "SELECT id, address FROM events WHERE latitude IS NULL OR longitude IS NULL ORDER BY date, start_time",
@@ -114,6 +125,9 @@ function toRecord(row: EventRow, pictures: PictureRow[]): EventRecord {
     instagramAccount: row.instagram_account ?? null,
     instagramPostUrl: row.instagram_post_url ?? null,
     ownerId: row.owner_id ?? null,
+    rsvpUrl: row.rsvp_url ?? null,
+    sourceUrl: row.source_url ?? null,
+    sourceScreenshot: row.source_screenshot ?? null,
     thumbnail: row.thumbnail,
     pictures: pictures.map((p) => ({ id: p.id, filename: p.filename })),
     createdAt: row.created_at,
@@ -188,7 +202,7 @@ export function listEvents(opts: ListEventsOptions): { events: EventRecord[]; to
  */
 export function createEvent(
   fields: EventFields,
-  images: { thumbnail: string | null; pictures: string[] },
+  images: { thumbnail: string | null; pictures: string[]; sourceScreenshot?: string | null },
   source: { instagramAccount: string | null; instagramPost: InstagramPost | null } = {
     instagramAccount: null,
     instagramPost: null,
@@ -214,6 +228,9 @@ export function createEvent(
       source.instagramAccount,
       source.instagramPost?.url ?? null,
       ownerId,
+      fields.rsvpUrl,
+      fields.sourceUrl,
+      images.sourceScreenshot ?? null,
       now,
       now,
     );
@@ -228,6 +245,8 @@ export function createEvent(
 export interface UpdateEventOptions {
   /** `undefined` keeps the current thumbnail, `null` clears it, a string replaces it. */
   thumbnail?: string | null;
+  /** Same for the source screenshot. */
+  sourceScreenshot?: string | null;
   addPictures?: string[];
   removePictureIds?: string[];
 }
@@ -257,6 +276,13 @@ export function updateEvent(
     if (existing.thumbnail && existing.thumbnail !== opts.thumbnail) orphanedFiles.push(existing.thumbnail);
     thumbnail = opts.thumbnail;
   }
+  let sourceScreenshot = existing.sourceScreenshot;
+  if (opts.sourceScreenshot !== undefined) {
+    if (existing.sourceScreenshot && existing.sourceScreenshot !== opts.sourceScreenshot) {
+      orphanedFiles.push(existing.sourceScreenshot);
+    }
+    sourceScreenshot = opts.sourceScreenshot;
+  }
 
   transaction(() => {
     stmt.updateEvent.run(
@@ -271,6 +297,9 @@ export function updateEvent(
       thumbnail,
       merged.latitude,
       merged.longitude,
+      merged.rsvpUrl,
+      merged.sourceUrl,
+      sourceScreenshot,
       now,
       id,
     );
@@ -294,7 +323,11 @@ export function deleteEvent(id: string): string[] | null {
   const existing = getEvent(id);
   if (!existing) return null;
   stmt.deleteEvent.run(id); // pictures cascade
-  return [...(existing.thumbnail ? [existing.thumbnail] : []), ...existing.pictures.map((p) => p.filename)];
+  return [
+    ...(existing.thumbnail ? [existing.thumbnail] : []),
+    ...(existing.sourceScreenshot ? [existing.sourceScreenshot] : []),
+    ...existing.pictures.map((p) => p.filename),
+  ];
 }
 
 /** Events that have no coordinates yet. */
