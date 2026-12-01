@@ -6,6 +6,7 @@ import { findInstagramPost, isDuplicatePostError } from "../instagram.ts";
 import { deleteUploads, eventImagesUpload, getUploadedImages, uploadUrl } from "../uploads.ts";
 import { currentUser } from "../auth.ts";
 import { isAdmin, requireEditAccess } from "../settings.ts";
+import { parseScreenshotRoute } from "../screenshot-parse.ts";
 import * as repo from "./repository.ts";
 import { createEventSchema, listEventsQuerySchema, updateEventSchema } from "./validation.ts";
 
@@ -25,10 +26,11 @@ function assertCanChange(req: Request, event: repo.EventRecord): void {
 /** Shape returned to clients: filenames become URLs, and `editable` says whether the caller may
  *  edit or remove it. Who owns an event isn't shown. */
 function serialize(event: repo.EventRecord, req: Request) {
-  const { thumbnail, pictures, ownerId: _ownerId, ...rest } = event;
+  const { thumbnail, sourceScreenshot, pictures, ownerId: _ownerId, ...rest } = event;
   return {
     ...rest,
     thumbnailUrl: thumbnail ? uploadUrl(thumbnail) : null,
+    sourceScreenshotUrl: sourceScreenshot ? uploadUrl(sourceScreenshot) : null,
     pictures: pictures.map((p) => ({ id: p.id, url: uploadUrl(p.filename) })),
     editable: canChange(req, event),
   };
@@ -87,6 +89,11 @@ function alreadyUploaded(url: string, eventId: string | null): HttpError {
   return new HttpError(409, "This Instagram post was already uploaded", { instagramPostUrl: url, eventId });
 }
 
+// POST /api/events/parse-screenshot  (multipart/form-data, `screenshot`: one image)
+// Reads the event out of a screenshot and answers its fields, to fill in the Add event form.
+// Nothing is saved: the form sends the screenshot again (as `sourceScreenshot`) when published.
+eventsRouter.post("/parse-screenshot", requireEditAccess, ...parseScreenshotRoute);
+
 // POST /api/events  (multipart/form-data or JSON)
 // Optional `instagramAccount` + `instagramPostUrl` mark an event made from an Instagram post
 // and add the post to that account's list of uploaded posts. Uploading the same post twice
@@ -117,6 +124,8 @@ eventsRouter.post("/", requireEditAccess, eventImagesUpload, async (req, res) =>
       endTime: input.endTime ?? null,
       roomNumber: input.roomNumber ?? null,
       description: input.description ?? "",
+      rsvpUrl: input.rsvpUrl ?? null,
+      sourceUrl: input.sourceUrl ?? null,
       latitude: coords?.latitude ?? null,
       longitude: coords?.longitude ?? null,
     };
@@ -125,7 +134,11 @@ eventsRouter.post("/", requireEditAccess, eventImagesUpload, async (req, res) =>
     try {
       return repo.createEvent(
         fields,
-        { thumbnail: images.thumbnail ?? null, pictures: images.pictures },
+        {
+          thumbnail: images.thumbnail ?? null,
+          pictures: images.pictures,
+          sourceScreenshot: images.sourceScreenshot ?? null,
+        },
         { instagramAccount: instagramAccount ?? null, instagramPost: instagramPostUrl ?? null },
         currentUser(req)?.id ?? null, // owned by whoever is logged in (the scraper isn't: admin key)
       );
@@ -145,9 +158,8 @@ eventsRouter.post("/", requireEditAccess, eventImagesUpload, async (req, res) =>
 // - `latitude`/`longitude` set the location; a new `address` without them is looked up again.
 eventsRouter.patch("/:id", requireEditAccess, eventImagesUpload, async (req, res) => {
   const result = await withUploadCleanup(req, async () => {
-    const { removePictureIds = [], removeThumbnail, latitude, longitude, ...patch } = updateEventSchema.parse(
-      req.body ?? {},
-    );
+    const { removePictureIds = [], removeThumbnail, removeSourceScreenshot, latitude, longitude, ...patch } =
+      updateEventSchema.parse(req.body ?? {});
     assertCoordinatePair(latitude, longitude);
     const id = eventId(req);
     const existing = repo.getEvent(id);
@@ -181,6 +193,7 @@ eventsRouter.patch("/:id", requireEditAccess, eventImagesUpload, async (req, res
 
     return repo.updateEvent(id, { ...patch, ...location }, {
       thumbnail: images.thumbnail ?? (removeThumbnail ? null : undefined),
+      sourceScreenshot: images.sourceScreenshot ?? (removeSourceScreenshot ? null : undefined),
       addPictures: images.pictures,
       removePictureIds,
     })!;

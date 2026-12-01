@@ -44,6 +44,7 @@ export function createApp() {
         "PATCH  /api/events/:id",
         "DELETE /api/events/:id",
         "DELETE /api/events/:id/pictures/:pictureId",
+        "POST   /api/events/parse-screenshot",
         "GET    /api/walkways?south=&west=&north=&east=",
         "GET    /api/mapdata?south=&west=&north=&east=",
         "GET    /api/geocode?q=address",

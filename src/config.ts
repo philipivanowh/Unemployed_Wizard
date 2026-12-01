@@ -37,6 +37,12 @@ export const config = {
   /** Python interpreter for the scraper (e.g. a virtualenv's python). */
   python: process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3"),
   scraperScript: path.join(root, "src", "worker.py"),
+  /** Reads an uploaded screenshot into an event (the Add event page), with the scraper's parser. */
+  screenshotScript: path.join(root, "src", "parse_screenshot.py"),
+  /** Longest a screenshot may take to read. A self-hosted model on a CPU needs a few minutes. */
+  screenshotTimeoutMs: Number(process.env.SCREENSHOT_TIMEOUT_SECONDS ?? 240) * 1000,
+  /** Screenshots one user may have read per hour (they use the same free API quota as the scraper). */
+  screenshotsPerHour: Number(process.env.SCREENSHOTS_PER_HOUR ?? 20),
   /**
    * A login with no upcoming events of its own is deleted once it hasn't been used for this many
    * hours (so someone who just logged in has time to add one). See src/auth.ts.

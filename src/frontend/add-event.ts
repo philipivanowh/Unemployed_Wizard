@@ -18,6 +18,9 @@
     freeItems: string[];
     description: string;
     thumbnailUrl: string | null;
+    rsvpUrl: string | null;
+    sourceUrl: string | null;
+    sourceScreenshotUrl: string | null;
     /** The viewer may edit it: they added it, or they're the admin. */
     editable: boolean;
     latitude: number | null;
@@ -407,6 +410,13 @@
   const mapStatus = byId<HTMLDivElement>("map-status");
   const pinStatus = byId<HTMLSpanElement>("pin-status");
   const clearPinButton = byId<HTMLButtonElement>("clear-pin");
+  const rsvpInput = byId<HTMLInputElement>("rsvpUrl");
+  const sourceInput = byId<HTMLInputElement>("sourceUrl");
+  const shotInput = byId<HTMLInputElement>("screenshot");
+  const shotDrop = byId<HTMLLabelElement>("shot-drop");
+  const shotSelected = byId<HTMLDivElement>("shot-selected");
+  const shotMessage = byId<HTMLDivElement>("shot-message");
+  const shotReread = byId<HTMLButtonElement>("shot-reread");
 
   const today = localDateIso(new Date());
   dateInput.value = today;
@@ -445,6 +455,7 @@
   function invalidTarget(name: string): HTMLElement | null {
     if (name === "freeItems") return byId("freeItems-box");
     if (name === "thumbnail") return dropzone;
+    if (name === "screenshot" || name === "sourceScreenshot") return shotDrop;
     return document.getElementById(name);
   }
 
@@ -493,6 +504,9 @@
     const photo = photoInput.files?.[0];
     if (photo && !PHOTO_TYPES.includes(photo.type)) errors.thumbnail = "Use a JPEG, PNG, WebP or GIF image.";
     else if (photo && photo.size > MAX_PHOTO_BYTES) errors.thumbnail = "The photo must be 10 MB or smaller.";
+    for (const input of [rsvpInput, sourceInput]) {
+      if (input.value.trim() && !webLink(input.value)) errors[input.id] = "Paste the full link, like https://forms.gle/abc123";
+    }
 
     for (const [name, message] of Object.entries(errors)) setFieldError(name, message);
     const first = Object.keys(errors)[0];
@@ -587,6 +601,186 @@
     transfer.items.add(file);
     photoInput.files = transfer.files;
     showPhoto();
+  });
+
+  // -------------------------------------------------------------------------
+  // Screenshot: read by the server (POST /api/events/parse-screenshot) to fill in the form, and
+  // kept with the event as its source. When editing, a new one is only attached, not read.
+
+  interface ParsedEvent {
+    title: string | null;
+    date: string | null;
+    startTime: string | null;
+    endTime: string | null;
+    address: string | null;
+    roomNumber: string | null;
+    freeItems: string[];
+    description: string;
+    rsvpUrl: string | null;
+  }
+
+  /** The screenshot to publish with the event (a new upload). */
+  let shotFile: File | null = null;
+  let shotUrl = "";
+  /** When editing: the event's current screenshot, until it's removed or replaced. */
+  let existingShotUrl = "";
+  let hadShot = false;
+  /** Bumped by every new read, so a slow answer for an older screenshot is ignored. */
+  let shotRead = 0;
+  let reading = false;
+
+  /** "forms.gle/x" → "https://forms.gle/x"; null if it can't be a web link (the server checks again). */
+  function webLink(text: string): string | null {
+    const s = text.trim();
+    if (!s) return null;
+    try {
+      const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`);
+      return (url.protocol === "https:" || url.protocol === "http:") && url.hostname.includes(".") ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function setShotMessage(text: string, state: "idle" | "busy" | "ok" | "warn" = "idle"): void {
+    shotMessage.textContent = text;
+    shotMessage.dataset.state = state;
+    shotMessage.hidden = !text;
+  }
+
+  function showShot(): void {
+    if (shotUrl.startsWith("blob:")) URL.revokeObjectURL(shotUrl);
+    shotUrl = shotFile ? URL.createObjectURL(shotFile) : existingShotUrl;
+    byId<HTMLImageElement>("shot-preview").src = shotUrl;
+    const link = byId<HTMLAnchorElement>("shot-link");
+    if (shotUrl) link.href = shotUrl;
+    else link.removeAttribute("href");
+    byId("shot-name").textContent = shotFile?.name || (shotUrl ? "Current screenshot" : "");
+    byId("shot-size").textContent = shotFile ? `${shotFile.size < 1024 * 1024 ? `${Math.ceil(shotFile.size / 1024)} KB` : `${(shotFile.size / 1024 / 1024).toFixed(1)} MB`} · shown on the event as its source` : "Shown on the event as its source";
+    shotSelected.hidden = !shotUrl;
+    shotDrop.hidden = Boolean(shotUrl);
+    shotReread.hidden = !shotFile || reading;
+    updatePreview();
+  }
+
+  function pickScreenshot(file: File): void {
+    setFieldError("screenshot", "");
+    if (!PHOTO_TYPES.includes(file.type)) return setFieldError("screenshot", "Use a JPEG, PNG, WebP or GIF image.");
+    if (file.size > MAX_PHOTO_BYTES) return setFieldError("screenshot", "The screenshot must be 10 MB or smaller.");
+    shotFile = file;
+    showShot();
+    if (editId) setShotMessage("Attached. It replaces the old screenshot when you save.", "ok");
+    else void readScreenshot();
+  }
+
+  function removeScreenshot(): void {
+    shotRead++; // forget a read in progress
+    reading = false;
+    shotFile = null;
+    existingShotUrl = "";
+    shotInput.value = "";
+    setShotMessage("");
+    setFieldError("screenshot", "");
+    showShot();
+    setBusy(false);
+  }
+
+  /** Puts what the screenshot says into the form; the user checks it before publishing. */
+  function applyParsed(event: ParsedEvent): string[] {
+    const missing: string[] = [];
+    const set = (input: HTMLInputElement | HTMLTextAreaElement, value: string | null | undefined, label?: string) => {
+      if (value) {
+        input.value = value;
+        setFieldError(input.id, "");
+      } else if (label) missing.push(label);
+    };
+    set(titleInput, event.title, "name");
+    set(dateInput, event.date, "date");
+    if (event.startTime) {
+      lastStart = "";
+      startPicker.setValue(event.startTime);
+      endPicker.setValue(event.endTime && event.endTime > event.startTime ? event.endTime : "");
+      lastStart = event.startTime;
+    } else missing.push("start time");
+    set(addressInput, event.address, "address");
+    set(roomInput, event.roomNumber);
+    set(descriptionInput, event.description);
+    set(rsvpInput, event.rsvpUrl);
+    if (event.freeItems.length) {
+      freeItems.clear();
+      for (const item of event.freeItems) freeItems.addFrom(item.replace(/,/g, " "));
+    }
+    if (event.address) {
+      if (pin && pinSource === "lookup") clearPin();
+      pendingLookup = lookUpAddress(event.address);
+    }
+    updateCounters();
+    syncPills();
+    updatePreview();
+    return missing;
+  }
+
+  async function readScreenshot(): Promise<void> {
+    if (!shotFile) return;
+    const read = ++shotRead;
+    reading = true;
+    shotReread.hidden = true;
+    setBusy(true);
+    setFieldError("screenshot", "");
+    setShotMessage("Reading the screenshot… this takes a few seconds.", "busy");
+    const data = new FormData();
+    data.append("screenshot", shotFile);
+    data.append("today", today);
+    try {
+      const res = await fetch("/api/events/parse-screenshot", { method: "POST", headers: adminHeaders(), body: data });
+      if (read !== shotRead) return;
+      if (res.status === 401) return goToLogin();
+      const body = (await res.json().catch(() => ({}))) as { event?: ParsedEvent; error?: string };
+      if (!res.ok || !body.event) {
+        setShotMessage(body.error ?? `Couldn't read the screenshot (HTTP ${res.status}). Fill in the form by hand; the screenshot stays attached.`, "warn");
+        return;
+      }
+      const missing = applyParsed(body.event);
+      const notes = ["Filled in from the screenshot. Check everything, then publish."];
+      if (missing.length) notes.push(`Couldn't find the ${missing.join(", ")}: please add ${missing.length === 1 ? "it" : "them"}.`);
+      if (body.event.date && body.event.date < today) notes.push("The date it found has already passed. Is it right?");
+      setShotMessage(notes.join(" "), missing.length || (body.event.date ?? today) < today ? "warn" : "ok");
+    } catch {
+      if (read === shotRead) setShotMessage("Couldn't reach the server to read it. Fill in the form by hand, or try again.", "warn");
+    } finally {
+      if (read === shotRead) {
+        reading = false;
+        shotReread.hidden = !shotFile;
+        setBusy(false);
+      }
+    }
+  }
+
+  shotInput.addEventListener("change", () => {
+    const file = shotInput.files?.[0];
+    if (file) pickScreenshot(file);
+  });
+  byId("shot-remove").addEventListener("click", removeScreenshot);
+  shotReread.addEventListener("click", () => void readScreenshot());
+  for (const type of ["dragenter", "dragover"]) {
+    shotDrop.addEventListener(type, (e) => {
+      e.preventDefault();
+      shotDrop.classList.add("over");
+    });
+  }
+  for (const type of ["dragleave", "drop"]) shotDrop.addEventListener(type, () => shotDrop.classList.remove("over"));
+  shotDrop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const file = (e as DragEvent).dataTransfer?.files[0];
+    if (file) pickScreenshot(file);
+  });
+  // Ctrl+V with an image anywhere on the page (not into a text field) attaches it as the screenshot.
+  document.addEventListener("paste", (e) => {
+    if (!formEnabled) return;
+    const file = Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith("image/"));
+    if (!file) return;
+    e.preventDefault();
+    pickScreenshot(file);
+    shotDrop.closest("section")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
   // -------------------------------------------------------------------------
@@ -836,6 +1030,7 @@
     where: byId("pv-where"),
     items: byId("pv-items"),
     desc: byId("pv-desc"),
+    links: byId("pv-links"),
     photo: byId<HTMLImageElement>("pv-photo"),
     map: byId("pv-map"),
     mapText: byId("pv-map-text"),
@@ -865,6 +1060,12 @@
     pv.desc.hidden = !desc;
     pv.photo.src = previewUrl;
     pv.photo.hidden = !previewUrl;
+    const links = [
+      rsvpInput.value.trim() ? "RSVP link" : "",
+      sourceInput.value.trim() || shotUrl ? (shotUrl && !sourceInput.value.trim() ? "Source screenshot" : "Source post") : "",
+    ].filter(Boolean);
+    pv.links.textContent = links.join(" · ");
+    pv.links.hidden = links.length === 0;
 
     if (pin) {
       pv.map.dataset.state = "ok";
@@ -884,13 +1085,21 @@
   let hadPhoto = false;
 
   function setBusy(busy: boolean): void {
-    submitButton.disabled = busy || !formEnabled;
-    submitButton.textContent = busy ? (editId ? "Saving…" : "Publishing…") : editId ? "Save changes" : "Publish event";
+    submitButton.disabled = busy || reading || !formEnabled;
+    submitButton.textContent = reading
+      ? "Reading the screenshot…"
+      : busy
+        ? editId
+          ? "Saving…"
+          : "Publishing…"
+        : editId
+          ? "Save changes"
+          : "Publish event";
   }
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!formEnabled) return;
+    if (!formEnabled || reading) return;
     clearErrors();
     resultBox.hidden = true;
     if (!validate()) return;
@@ -910,6 +1119,8 @@
     put("roomNumber", roomInput.value.trim());
     put("freeItems", freeItems.all.join(", "));
     put("description", descriptionInput.value.trim());
+    put("rsvpUrl", webLink(rsvpInput.value) ?? "");
+    put("sourceUrl", webLink(sourceInput.value) ?? "");
     if (pin) {
       const { lat, lng } = pin.getLatLng();
       data.append("latitude", lat.toFixed(6));
@@ -918,6 +1129,8 @@
     const photo = photoInput.files?.[0];
     if (photo) data.append("thumbnail", photo);
     else if (editId && hadPhoto && !existingPhotoUrl) data.append("removeThumbnail", "true");
+    if (shotFile) data.append("sourceScreenshot", shotFile);
+    else if (editId && hadShot && !existingShotUrl) data.append("removeSourceScreenshot", "true");
 
     setBusy(true);
     try {
@@ -943,7 +1156,7 @@
           }
         }
         if (res.status === 413) {
-          setFieldError("thumbnail", "The photo is too large (10 MB max).");
+          setFieldError(shotFile ? "screenshot" : "thumbnail", "The image is too large (10 MB max).");
           placed = true;
         }
         showFormError(placed ? "Please fix the highlighted fields." : body.error ?? `Something went wrong (HTTP ${res.status}). Please try again.`);
@@ -969,6 +1182,7 @@
     freeItems.clear();
     photoInput.value = "";
     showPhoto();
+    removeScreenshot();
     clearPin();
     lookupLabel = "";
     updateCounters();
@@ -1037,6 +1251,14 @@
     hadPhoto = Boolean(event.thumbnailUrl);
     existingPhotoUrl = event.thumbnailUrl ?? "";
     showPhoto();
+    rsvpInput.value = event.rsvpUrl ?? "";
+    sourceInput.value = event.sourceUrl ?? "";
+    shotFile = null;
+    shotInput.value = "";
+    hadShot = Boolean(event.sourceScreenshotUrl);
+    existingShotUrl = event.sourceScreenshotUrl ?? "";
+    setShotMessage("");
+    showShot();
 
     // A pin from the saved location. It counts as an address lookup, so changing the
     // address looks it up again and moves the pin; dragging it makes it yours.
@@ -1093,6 +1315,9 @@
     if (heading) heading.textContent = "Edit event";
     const intro = document.querySelector(".page-head p");
     if (intro) intro.textContent = "Change anything below, then save. Everyone sees the update on the map.";
+    byId("s0").firstChild!.textContent = "Screenshot ";
+    byId("shot-cta").textContent = "Attach a screenshot of the post or poster";
+    byId("shot-hint").textContent = "It's shown on the event as its source. Drag one here, or paste it with Ctrl+V.";
     setBusy(false);
 
     try {

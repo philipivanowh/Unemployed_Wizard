@@ -54,7 +54,9 @@ Environment variables (all optional):
 | `SCRAPER` | `auto` | Run the scraper inside the server: `auto` (when `IG_ACCESS_TOKEN` is set), `on` or `off` |
 | `PYTHON` | `python3` (`python` on Windows) | Python interpreter for the scraper, e.g. a virtualenv's |
 | `IG_ACCESS_TOKEN` | none | Instagram Graph API token for the scraper |
-| `GEMINI_API_KEY`, … | none | The scraper's parser keys (see [src/readme.md](src/readme.md#parser-apis)) |
+| `GEMINI_API_KEY`, … | none | The scraper's parser keys (see [src/readme.md](src/readme.md#parser-apis)). Reading screenshots on the add-event page uses them too |
+| `SCREENSHOT_TIMEOUT_SECONDS` | `240` | Longest one screenshot may take to read |
+| `SCREENSHOTS_PER_HOUR` | `20` | Screenshots one user may have read per hour (they share the parser's free quota with the scraper) |
 
 ## Frontend
 
@@ -94,6 +96,14 @@ Environment variables (all optional):
   The page then says whether the event will show on the map, and links to it. Opened as
   `/add-event.html?edit=<id>` (the popup's **Edit** button), it loads that event and **Save changes** updates it.
   Clearing a field (end time, room, description, free items) or removing the photo clears it on the event.
+  - **Start from a screenshot**: upload (or drag, or paste with Ctrl+V) a screenshot of a post, story or poster.
+    The server reads it with the scraper's parser (`src/parse_screenshot.py`) and fills in the form: name, date,
+    times, address, room, what's free, description and RSVP link. The user checks it and publishes. The screenshot
+    is kept with the event as its source. If reading fails, or no parser key is set, the form is filled in by hand
+    and the screenshot stays attached. When editing, a new screenshot is only attached, not read.
+  - **RSVP link** and **Link to the post** (both optional) take any web link; `forms.gle/abc` gets `https://` added.
+  - The map popup shows **RSVP**, the source post (**Instagram post** for scraped events) and the **Screenshot** as
+    links that open in a new tab.
 
 ### Logins
 
@@ -207,6 +217,10 @@ address can't be found, both coordinates are `null`. At startup the server retri
   "latitude": 42.3594,
   "longitude": -71.0938,
   "thumbnailUrl": "/uploads/1a2b….jpg",
+  "rsvpUrl": "https://forms.gle/abc123",
+  "sourceUrl": "https://www.instagram.com/p/C1abcDEF/",
+  "sourceScreenshotUrl": "/uploads/5e6f….png",
+  "instagramPostUrl": null,
   "pictures": [{ "id": "9e8d…", "url": "/uploads/3c4d….png" }],
   "createdAt": "2026-11-21T17:00:00.000Z",
   "updatedAt": "2026-11-21T17:00:00.000Z"
@@ -228,6 +242,7 @@ address can't be found, both coordinates are `null`. At startup the server retri
 | `PATCH`  | `/api/events/:id`                       | Edit an event (partial)         |
 | `DELETE` | `/api/events/:id`                       | Delete an event and its images  |
 | `DELETE` | `/api/events/:id/pictures/:pictureId`   | Delete one extra picture        |
+| `POST`   | `/api/events/parse-screenshot`          | Multipart `screenshot` (+ optional `today`): reads the event out of it and answers `{ event: { title, date, startTime, … rsvpUrl } }`, missing fields `null`. Saves nothing. Needs a login |
 | `POST`   | `/api/auth/login`                       | `{ username, password }`: logs in, or makes the account. `401` wrong password |
 | `POST`   | `/api/auth/logout`                      | Ends the session                |
 | `GET`    | `/api/auth/me`                          | `{ user: { username, isAdmin } \| null }` |
@@ -244,17 +259,20 @@ the admin may make changes.
 `POST` and `PATCH` accept `multipart/form-data` (needed for images) or JSON.
 
 Form fields: `title`, `date`, `startTime`, `endTime`, `address`, `roomNumber`,
-`freeItems`, `description`, `latitude`, `longitude`. Send `latitude` and `longitude` together, or leave both out
+`freeItems`, `description`, `rsvpUrl`, `sourceUrl`, `latitude`, `longitude`. `rsvpUrl` and `sourceUrl` must be
+http(s) links. Send `latitude` and `longitude` together, or leave both out
 to look up the address. You can send `freeItems` as a JSON array (`["Pizza","Soda"]`),
 as a comma-separated string (`Pizza, Soda`), or as a repeated field.
 
-File fields: `thumbnail` (one image) and `pictures` (multiple images).
+File fields: `thumbnail` (one image), `pictures` (multiple images) and `sourceScreenshot` (the screenshot the event
+was added from).
 
 `PATCH` extras:
-- Send a new `thumbnail` file to replace the thumbnail, or `removeThumbnail=true` to clear it.
+- Send a new `thumbnail` file to replace the thumbnail, or `removeThumbnail=true` to clear it. Same for
+  `sourceScreenshot` / `removeSourceScreenshot=true`.
 - Uploaded `pictures` are **added** to the existing ones.
 - `removePictureIds` deletes existing pictures. It takes a JSON array or a comma-separated list.
-- An empty `endTime` or `roomNumber` clears that field.
+- An empty `endTime`, `roomNumber`, `rsvpUrl` or `sourceUrl` clears that field.
 
 ### Instagram sources
 

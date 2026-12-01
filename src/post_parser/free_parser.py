@@ -52,7 +52,9 @@ Answer with ONE JSON object and nothing else, in this schema:
   "location": "string|null",
   "address_line_1": "string|null",
   "address_line_2": "string|null",
-  "conditions": "string|null"
+  "conditions": "string|null",
+  "free_items": ["string"],
+  "rsvp_url": "string|null"
 }
 
 Rules:
@@ -66,7 +68,19 @@ Rules:
 - location: the place as written (building, room, venue). address_line_1: a street address if one
   is given or the building is well known (e.g. "3480 McTavish St"). address_line_2: the room.
 - conditions: who can get it and any limits (e.g. "McGill student ID", "first 50 people").
+- free_items: what is free, as short items ("pizza", "coffee", "tote bags"). [] if unclear.
+- rsvp_url: a link to RSVP, register or get tickets, if one is written out in full or nearly
+  (e.g. "forms.gle/abc123", "https://lu.ma/xyz"). null for "link in bio" or anything you can't read.
 - if any information is inferable or guessable, you may make an educated guess.
+"""
+
+# For a screenshot someone uploads to add an event themselves: they already decided it belongs on
+# the map, so extract it whatever it offers.
+SCREENSHOT_PROMPT = SYSTEM_PROMPT + """
+This time the image is a screenshot (of a post, story, poster, email or message) that a user uploaded
+to add the event to the map themselves. Always extract the event: set is_deal to true and fill every
+field you can, even if nothing is clearly free. "today" is the date the screenshot was uploaded; use
+it to work out weekdays and relative dates. The caption is usually empty: read everything from the image.
 """
 
 NOT_A_DEAL = json.dumps({"is_deal": False, **{k: None for k in (
@@ -123,10 +137,10 @@ class Gemini:
         self.key = os.environ["GEMINI_API_KEY"]
         self.model = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
 
-    def ask(self, text, images, timeout):
+    def ask(self, text, images, timeout, system=SYSTEM_PROMPT):
         parts = [{"text": text}] + [{"inline_data": {"mime_type": mime, "data": b64}} for mime, b64 in images]
         body = {
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
         }
@@ -149,13 +163,13 @@ class OpenAICompatible:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.key, self.model = key, model
 
-    def ask(self, text, images, timeout):
+    def ask(self, text, images, timeout, system=SYSTEM_PROMPT):
         content = [{"type": "text", "text": text}] + [
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}} for mime, b64 in images]
         body = {
             "model": self.model,
             "temperature": 0,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
         }
         r = self.session.post(self.url, json=body, timeout=timeout,
                               headers={"Authorization": f"Bearer {self.key}"})
@@ -180,13 +194,13 @@ class Ollama:
         self.timeout = float(os.getenv("OLLAMA_TIMEOUT", "900"))
         _prepare_ollama(self)
 
-    def ask(self, text, images, timeout):
+    def ask(self, text, images, timeout, system=SYSTEM_PROMPT):
         user = {"role": "user", "content": text}
         if images:
             user["images"] = [b64 for _, b64 in images]
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, user],
+            "messages": [{"role": "system", "content": system}, user],
             "format": "json",
             "stream": False,
             "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),  # stay loaded between posts of a pass
@@ -364,6 +378,18 @@ class FreeParser:
             "today": datetime.now(timezone.utc).date().isoformat(),
             "caption": post_info.get("caption") or "",
         }
+        return self._ask(prompt, images, SYSTEM_PROMPT)
+
+    def evaluate_screenshot(self, data, today=None, note=""):
+        """Reads an uploaded screenshot (the image's bytes) and returns the same JSON string, always
+        as an event (SCREENSHOT_PROMPT). `note` is optional text the user typed alongside it."""
+        mime = _mime_of(data)
+        if not mime:
+            raise ValueError("not a JPEG, PNG, WebP or GIF image")
+        prompt = {"today": today or datetime.now(timezone.utc).date().isoformat(), "caption": note or ""}
+        return self._ask(prompt, [(mime, base64.b64encode(data).decode("ascii"))], SCREENSHOT_PROMPT)
+
+    def _ask(self, prompt, images, system):
         if LOCAL_OCR:
             prompt["image_text"] = [_ocr(b64) for _, b64 in images]
         if not SEND_IMAGES:  # a text-only model reads the OCR'd text instead
@@ -378,7 +404,7 @@ class FreeParser:
                 errors.append(f"{provider.name}: paused for {wait / 60:.0f} more min")
                 continue
             try:
-                answer = provider.ask(text, images, self.timeout)
+                answer = provider.ask(text, images, self.timeout, system=system)
             except requests.RequestException as e:
                 _cool_down(provider.name, 120)
                 errors.append(f"{provider.name}: {type(e).__name__}: {e}")

@@ -68,6 +68,9 @@ const addedColumns: [string, string][] = [
   // The user who added the event (null: added before logins existed, or by the scraper). When the
   // user is deleted (auth.ts: once none of their events is upcoming), their past events stay.
   ["owner_id", "TEXT REFERENCES users (id) ON DELETE SET NULL"],
+  ["rsvp_url", "TEXT"], // where to RSVP / register, if anywhere
+  ["source_url", "TEXT"], // a link to where the event was announced (any site), added by hand
+  ["source_screenshot", "TEXT"], // filename (upload dir) of the screenshot it was added from
 ];
 for (const [column, type] of addedColumns) {
   if (!eventColumns.has(column)) db.exec(`ALTER TABLE events ADD COLUMN ${column} ${type}`);

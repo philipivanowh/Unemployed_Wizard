@@ -199,6 +199,34 @@ def place_and_room(parsed):
     return ", ".join(parts), (room[:50] if room else None)
 
 
+def normalize_url(value):
+    """'forms.gle/abc' -> 'https://forms.gle/abc'. None unless it looks like a web link (the parser
+    may write "link in bio" or a half-read address)."""
+    url = (value or "").strip() if isinstance(value, str) else ""
+    url = url.strip(".,;)(<>\"'")
+    if not url:
+        return None
+    if not re.match(r"https?://", url, re.I):
+        url = "https://" + url
+    if len(url) > 500 or not re.fullmatch(r"https?://[\w-]+(\.[\w-]+)+(:\d+)?([/?#]\S*)?", url, re.I):
+        return None
+    return url
+
+
+def free_items_of(parsed):
+    """The parser's list of free things, cleaned. Falls back to the title (the API needs one)."""
+    items = parsed.get("free_items")
+    if isinstance(items, str):
+        items = items.split(",")
+    seen, out = set(), []
+    for item in items if isinstance(items, list) else []:
+        text = str(item or "").strip().replace(",", " ")[:100]
+        if text and text.lower() not in seen and len(out) < 20:
+            seen.add(text.lower())
+            out.append(text)
+    return out
+
+
 def to_event(parsed, post, username):
     """Map the parser's answer onto the TypeScript API's schema (see src/events/validation.ts),
     tagging it with the Instagram post it came from. Raises ValueError if it can't be an event."""
@@ -226,9 +254,10 @@ def to_event(parsed, post, username):
         "endTime": normalize_time(parsed.get("end_time")),
         "address": address[:300],
         "roomNumber": room,
-        # The parser has no list of items and the API needs at least one.
-        "freeItems": [parsed["title"][:100]],
+        # The API needs at least one item; the title says what's free if the parser listed nothing.
+        "freeItems": free_items_of(parsed) or [parsed["title"][:100]],
         "description": description[:5000],
+        "rsvpUrl": normalize_url(parsed.get("rsvp_url")),
         "instagramAccount": username,  # lets the backend remember which posts it has handled
         "instagramPostUrl": post["permalink"],
     }

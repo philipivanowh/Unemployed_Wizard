@@ -51,6 +51,28 @@ const timeField = z
 const coordinate = (min: number, max: number) =>
   z.preprocess(emptyToNull, z.coerce.number().min(min).max(max).nullable());
 
+/** An http(s) link; "forms.gle/abc" gets https:// added. Empty means none. */
+const webLink = z.preprocess(
+  (v) => {
+    const value = emptyToNull(v);
+    if (typeof value !== "string") return value;
+    const s = value.trim();
+    return /^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`;
+  },
+  z
+    .string()
+    .max(500)
+    .refine((s) => {
+      try {
+        const url = new URL(s);
+        return (url.protocol === "https:" || url.protocol === "http:") && url.hostname.includes(".");
+      } catch {
+        return false;
+      }
+    }, "Not a web link. Paste the full address, like https://forms.gle/abc123")
+    .nullable(),
+);
+
 const requiredText = (max: number) => z.string().trim().min(1, "Required").max(max);
 
 const eventFields = {
@@ -70,6 +92,8 @@ const eventFields = {
   description: z.string().trim().max(5000),
   latitude: coordinate(-90, 90),
   longitude: coordinate(-180, 180),
+  rsvpUrl: webLink,
+  sourceUrl: webLink,
 };
 
 /** Instagram username, "@username" or profile link -> lowercase username. Empty means none. */
@@ -121,6 +145,8 @@ export const createEventSchema = z.object({
   description: eventFields.description.optional(),
   latitude: eventFields.latitude.optional(),
   longitude: eventFields.longitude.optional(),
+  rsvpUrl: eventFields.rsvpUrl.optional(),
+  sourceUrl: eventFields.sourceUrl.optional(),
   /** Instagram account the event came from (set by the scraper). Optional. */
   instagramAccount: instagramAccountField.optional(),
   /** Link to the Instagram post the event came from. Needs instagramAccount. */
@@ -137,6 +163,8 @@ export const updateEventSchema = z
     removePictureIds: z.preprocess(toStringList, z.array(z.string().min(1)).max(100)).optional(),
     /** Clear the thumbnail without uploading a new one. */
     removeThumbnail: z.preprocess(toBoolean, z.boolean()).optional(),
+    /** Clear the source screenshot without uploading a new one. */
+    removeSourceScreenshot: z.preprocess(toBoolean, z.boolean()).optional(),
   });
 
 export const listEventsQuerySchema = z.object({

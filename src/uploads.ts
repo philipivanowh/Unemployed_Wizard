@@ -25,13 +25,14 @@ const storage = multer.diskStorage({
  * Accepts multipart/form-data with:
  *   - `thumbnail`: a single image
  *   - `pictures`:  up to `maxPicturesPerEvent` images
+ *   - `sourceScreenshot`: the screenshot the event was added from (shown as its source)
  * Text fields end up in `req.body`.
  */
 export const eventImagesUpload = multer({
   storage,
   limits: {
     fileSize: config.maxUploadBytes,
-    files: config.maxPicturesPerEvent + 1,
+    files: config.maxPicturesPerEvent + 2,
   },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype in MIME_TO_EXT) cb(null, true);
@@ -40,11 +41,13 @@ export const eventImagesUpload = multer({
 }).fields([
   { name: "thumbnail", maxCount: 1 },
   { name: "pictures", maxCount: config.maxPicturesPerEvent },
+  { name: "sourceScreenshot", maxCount: 1 },
 ]);
 
 export interface UploadedEventImages {
   thumbnail?: string;
   pictures: string[];
+  sourceScreenshot?: string;
   /** Every filename saved for this request, for cleanup on failure. */
   all: string[];
 }
@@ -53,7 +56,9 @@ export function getUploadedImages(req: Request): UploadedEventImages {
   const files = req.files as Record<string, Express.Multer.File[]> | undefined;
   const thumbnail = files?.thumbnail?.[0]?.filename;
   const pictures = (files?.pictures ?? []).map((f) => f.filename);
-  return { thumbnail, pictures, all: thumbnail ? [thumbnail, ...pictures] : pictures };
+  const sourceScreenshot = files?.sourceScreenshot?.[0]?.filename;
+  const all = [thumbnail, sourceScreenshot, ...pictures].filter((f): f is string => Boolean(f));
+  return { thumbnail, pictures, sourceScreenshot, all };
 }
 
 export function uploadUrl(filename: string): string {
